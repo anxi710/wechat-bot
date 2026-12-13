@@ -1,20 +1,35 @@
-# WeChat Bot
+<h1 align="center">WeChat Bot</h1>
 
-一个在 Linux 上运行的个人微信群助手。可以选一段消息起草回复，也可以把备用号放在独立桌面里，只监听一个已绑定的群。项目名是 WeChat Bot，群里叫它什么由你定，默认叫 `hermes`。
+<p align="center">Linux 上的个人微信群助手。选一段消息起草回复，或让助手在一个指定群里自动答疑。</p>
 
-> 实机验证范围为 Fedora Linux 45 KDE，x86_64，官方 Linux 微信 4.1.13.29。宿主机使用 Wayland，容器内使用 Xvnc 和 Qt xcb。
+<p align="center">
+  <a href="https://github.com/anxi710/wechat-bot/releases/latest"><img src="https://img.shields.io/github/v/release/anxi710/wechat-bot?label=Release&amp;color=1168cf" alt="最新正式版"></a>
+  <a href="https://github.com/anxi710/wechat-bot/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/anxi710/wechat-bot/ci.yml?branch=main&amp;label=CI&amp;logo=githubactions&amp;logoColor=white" alt="主分支离线测试"></a>
+  <a href="COMPATIBILITY.md"><img src="https://img.shields.io/badge/Fedora-45%20KDE-294172?logo=fedora&amp;logoColor=white" alt="实测系统 Fedora 45 KDE"></a>
+  <a href="COMPATIBILITY.md"><img src="https://img.shields.io/badge/WeChat-4.1.13.29-148455?logo=wechat&amp;logoColor=white" alt="实测 Linux 微信 4.1.13.29"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/anxi710/wechat-bot?label=License&amp;color=6951ba" alt="MIT 许可证"></a>
+</p>
+
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#群聊命令">群聊命令</a> ·
+  <a href="#工作原理">工作原理</a> ·
+  <a href="#技术栈">技术栈</a> ·
+  <a href="SECURITY.md">安全与隐私</a>
+</p>
+
+> [!WARNING]
+> 这是一个 AI 辅助开发的非官方项目。请先审查代码和权限，在隔离环境中测试。模型可能误读群聊或给出错误信息，请自行甄别并核实重要结论。
 >
-> 其他发行版、微信版本或桌面组合请先按[兼容性与 Agent Harness 适配指南](COMPATIBILITY.md)自行适配。文中区分实机验证、隔离测试和未验证能力。离线测试通过不能证明某个微信版本支持自动回复。
+> 自动操作微信可能导致账号受限。请使用获授权的备用号，征得群成员同意后再启用。待机时仍记录群聊，相关文字和照片可能发送给 OpenAI。
+>
+> 微信在容器内运行，Codex 在宿主机上运行。程序请求只读沙箱并禁用本地工具。若限制失效，恶意消息可能诱导模型读取或泄露本地文件。建议使用没有私人资料的独立系统用户。
 
-## 启用前先看风险
+实机验证限于 Fedora Linux 45 KDE（x86_64、Wayland）和官方 Linux 微信 4.1.13.29。其他组合请先按[兼容性与 Agent Harness 适配指南](COMPATIBILITY.md)自行适配并验证。离线测试通过不能证明其他版本支持自动回复。
 
-- 微信在容器里，Codex 在宿主机上用你的账号运行。程序请求只读沙箱并禁用本地工具。若限制失效、客户端被替换或你额外开放权限，恶意群消息可能诱导助手读取本地文件，把文档、源码或凭据泄露给模型或群成员。建议使用没有私人资料的独立系统用户。
-- 待机仍记录群聊并生成摘要。相关文字、引用和照片可能离开本机。任意群成员都可能触发模型调用、消耗额度或诱导助手复述旧消息。详见[数据去向、隔离范围和停用方法](SECURITY.md)。
-- 这是非官方桌面自动化工具，微信账号有受限风险。请仅使用有权操作的备用号，在成员知情同意的测试群启用。程序不能验证原生提及、发信人和群的全局身份，手打口令也能触发。
+## 快速开始
 
-## 先试一下
-
-在项目根目录执行以下命令。前两条只查看帮助和本机能力。最后一条运行离线试验，不用登录微信或 Codex。
+[下载最新源码包](https://github.com/anxi710/wechat-bot/releases/latest)，解压后进入项目根目录。以下命令使用系统 Python 3 和 Click，打包测试还需要 PyQt6。无需登录微信或 Codex。
 
 ```sh
 ./wechat-bot --help
@@ -22,38 +37,89 @@
 ./desktop/test-package
 ```
 
-命令使用系统的 `/usr/bin/python3`。上面的检查需要 Click，打包测试还需要 PyQt6。完整的[环境要求与复测命令](CONTRIBUTING.md)列出了测试依赖。
+`status` 只检查本机环境，不读聊天或剪贴板，也不判断微信是否已登录。最后一条命令用模拟数据检查打包结果。
 
-| 想做什么 | 从哪里开始 |
+| 想做什么 | 如何开始 |
 | --- | --- |
-| 给一段话拟回复 | `./wechat-bot stdin`，输入文字后另起一行按 Ctrl+D。核对预览，确认后才调用模型。 |
-| 总结选区 | 复制一段聊天，在 Wayland 桌面执行 `./wechat-bot clipboard`，核对原文后选「提交并总结」。终端使用 `./wechat-bot stdin --summary`。 |
-| 在一个群里持续运行 | 按[后台安装指南](desktop/README.md)准备 Podman、登录、绑定并启用。全新安装默认暂停，不自动启动。 |
-| 接入自己的 MCP 客户端 | 参阅[仅交接一份草稿](skills/cli-anything-wechat/SKILL.md)。 |
+| 手动起草 | 运行 `./wechat-bot stdin`，输入文本，另起一行按 Ctrl+D。确认原文后才调用模型，草稿由你审核和发送。 |
+| 总结聊天 | 在 Wayland 桌面复制消息，运行 `./wechat-bot clipboard`，选择「提交并总结」。终端也可用 `./wechat-bot stdin --summary`。 |
+| 后台自动回复 | 按[后台安装指南](desktop/README.md)准备私有桌面、登录并绑定一个群。新安装默认暂停，确认后运行 `wx-desk ask`。 |
+| 交给自己的 MCP 客户端 | 使用 `./wechat-bot stdin --manual`，按[单次交稿说明](skills/cli-anything-wechat/SKILL.md)领取原文并交回草稿。 |
 
-自动起草和后台问答需要宿主机已登录的 Codex CLI，默认模型为 `gpt-6.3-astra`。请先核对[模型与工具限制](COMPATIBILITY.md#模型与工具限制)。使用现有账号额度。
+内置起草和后台问答使用宿主机上已登录的 Codex CLI，默认模型为 `gpt-6.3-astra`，消耗你的账号额度。启用前请核对[模型与工具限制](COMPATIBILITY.md#模型与工具限制)。
 
-## 群里怎么用
+## 群聊命令
 
-| 默认口令 | 效果 |
+以下示例使用默认昵称 `hermes`。程序匹配窗口里的文字，无法可靠验证原生提及、发信人或群的全局身份。任何群成员手打相同口令都可能触发。
+
+| 发到群里 | 助手的行为 |
 | --- | --- |
-| `@hermes /ask 周末去杭州，带老人怎么玩？` | 待机时只答一次，不问候、不退场。可以先发 1 至 9 张图，或引用一条消息。 |
-| `@hermes /chat` | 问候并开启 5 分钟连续对话。期间可以点名、直接提问或补充条件。 |
-| `/ask 只看西湖边的` | 在连聊中明确追问。每次有效提问续时 5 分钟。 |
-| `/stop` | 提前结束连聊。已经发出的消息无法撤回。 |
-| `@hermes /status` | 查看待机状态、剩余时间、队列和历史接续情况。 |
-| `@hermes /help` | 显示简短命令表。单发 `/help` 不响应。 |
+| `@hermes /ask 周末去杭州，带老人怎么玩？` | 待机时只答一次，不开启连聊。可引用一条消息，或先连续发送 1 至 9 张照片。 |
+| `@hermes /chat` | 问候并开启 5 分钟连聊。期间可直接提问、追问或补充条件。 |
+| `/ask 只看西湖边的` | 连聊中明确追问。每次有效提问续时 5 分钟。 |
+| `/stop` | 提前结束连聊，回到待机。已发出的消息无法撤回。 |
+| `@hermes /status` | 查看剩余时间、队列和历史接续情况。 |
+| `@hermes /help` | 显示简短命令表。单发 `/help` 不响应。帮助和状态查询都不续时。 |
 
-安装后可用 `wx-desk name` 查看名称。运行中改名请先 `wx-desk pause`，再执行 `wx-desk name 小助手`。自行把备用号的群昵称改成相同名字。确认目标群后执行 `wx-desk ask`。现在用 `@小助手 /ask 你好`。改名不修改微信账号或原群绑定。
+要改名，先用 `wx-desk name` 查看当前名称。运行 `wx-desk pause` 后执行 `wx-desk name 小助手`，再手动把备用号的群昵称改为「小助手」。核对目标群后运行 `wx-desk ask`，即可使用 `@小助手 /ask 你好`。改名不会改变原群绑定。
 
-## 消息会去哪里
+## 工作原理
 
-开启监听后，待机仍记录群文字。问答使用最近 6 小时原文和更早的摘要，关联照片按需提交给 OpenAI。每 6 小时汇总新增文字。原文满 3 天且摘要核对成功后才清理，摘要长期保留。公开搜索可能把关键词、时间范围和站点发给 Exa。`/stop` 只结束对话。要停止记录，请在宿主机用 `wx-desk pause`。
+容器里的 `wx-ask guest` 读取绑定群的可见消息。宿主机上的 `wx-ask host` 管理记录，直接调用 Codex CLI 处理问题。两端通过本机管道逐行交换 JSON 消息，无需配置 Webhook 或保持外部助手会话在线。
 
-[数据与安全边界](SECURITY.md) · [实机与适配](COMPATIBILITY.md) · [后台安装](desktop/README.md) · [实现说明](agent-harness/WECHAT.md) · [测试指南](agent-harness/cli_anything/wechat/tests/TEST.md) · [性能复测](PERF.md) · [参与开发](CONTRIBUTING.md)
+```mermaid
+flowchart TD
+    route(["绑定群的新消息"]) -->|普通聊天| quiet["不回复"]
+    route -->|提问或追问| ask["Codex 生成回答"]
+    route -->|帮助或状态| local["本地生成回复"]
+    ask -->|需要查证| web["检索公开网页"]
+    ask -->|直接回答| guard{"发送前复核"}
+    web --> guard
+    local --> guard
+    guard -->|通过| send(["发送并核对回显"])
+    guard -->|未通过| skip["停止发送"]
 
-## 许可与来源
+    classDef model fill:#eaf2ff,stroke:#4e79bd,color:#173e79
+    classDef desktop fill:#e1f6ed,stroke:#258568,color:#104e3e
+    classDef decision fill:#fff5dc,stroke:#bb8626,color:#61430b
+    classDef silent fill:#f1f5f9,stroke:#94a3b8,color:#334155
+    class ask,web model
+    class route,local,send desktop
+    class guard decision
+    class quiet,skip silent
+```
 
-项目自有代码按 [MIT](LICENSE) 授权。© 2026 WeChat Bot Contributors。命令行组织方式参考 [HKUDS CLI-Anything](https://github.com/HKUDS/CLI-Anything)，保留 `wx-hermes` 和 `cli-anything-wechat` 入口。
+前台的 `--manual` 走单独的[本机 MCP 接口](agent-harness/WECHAT.md#单次起草与手动交稿)。独立客户端用一次性取件码领取一段经你确认的原文，只能交回草稿。是否发送由你决定。
 
-本仓库不分发微信客户端、Podman 镜像、Codex、Qt 或 PyQt。第三方软件适用各自的条款。参阅 [PyQt 许可说明](https://www.riverbankcomputing.com/commercial/license-faq)。`prepare.sh` 使用本机官方客户端在本地构建镜像，请勿把镜像或客户端压缩包上传至本仓库。
+### 从判断到发送
+
+- 连聊期间，助手结合上下文判断普通发言是新问题、对上一问的补充，还是群友闲聊。即使最终没有回复，相关文字也可能已提交给 OpenAI。
+- 问答可带上最近 6 小时的群文字、更早的摘要、引用和关联照片。需要查证时，程序单独提取公开关键词，由 Codex 搜索网页。近期查询还可能把关键词、日期和站点限制交给 Exa。检索步骤不接收整段群历史或照片。
+- 发送前，程序再次核对群标题、原消息和空输入框。为避免断线后重复回复，助手在写入前将问题移出补答队列，最多点击一次发送按钮。结果不明时不重发。本地回显无法证明对方已收到消息。
+
+### 待机时会记录什么
+
+`/stop` 只结束连聊。待机时仍记录群文字，每 6 小时将新增文字交给 OpenAI 生成摘要，跨天补齐。原文满 3 天且摘要核对成功后才清理，每日摘要长期保留。照片在记录里只留占位符，文字回答会保留。微信客户端缓存另计。
+
+要停止记录和自动回复，请在宿主机运行 `wx-desk pause`。详见[数据去向、权限与停用方法](SECURITY.md)。
+
+## 技术栈
+
+| 模块 | 技术 | 用途 |
+| --- | --- | --- |
+| [命令行与预览](agent-harness/cli_anything/wechat/wechat_cli.py) | Python 3、Click、PyQt6 | 解析命令，预览选区并确认是否提交。 |
+| [后台服务](desktop/service.sh) | systemd 用户服务、无特权 Podman | 分别管理私有桌面与监听进程，断线后核对原群并尝试接续。 |
+| [私有桌面](desktop/session/start.sh) | Xvnc、Openbox、Qt xcb | 在独立 X11 桌面运行官方 Linux 微信。 |
+| [监听](agent-harness/cli_anything/wechat/utils/ask.py)与[发送](agent-harness/cli_anything/wechat/utils/private_x11.py) | D-Bus、AT-SPI、XTest | 通过无障碍接口读写文字，用 XTest 点击发送按钮。 |
+| [本地记忆](agent-harness/cli_anything/wechat/core/memory.py) | JSONL、JSON | 按群保存文字，校验每日摘要，清理过期原文。 |
+| [问答](agent-harness/cli_anything/wechat/core/ask.py)与[检索](agent-harness/cli_anything/wechat/core/web.py) | Codex CLI、Exa | 判断意图、处理图文问题，按需查证公开资料。 |
+
+[实现与边界](agent-harness/WECHAT.md) · [测试指南](agent-harness/cli_anything/wechat/tests/TEST.md) · [性能复测](PERF.md) · [参与开发](CONTRIBUTING.md)
+
+## 致谢与许可
+
+感谢 [HKUDS / CLI-Anything](https://github.com/HKUDS/CLI-Anything) 提供的 Agent Harness 开发指南。项目参考了它的命令映射、后端分层和子进程测试方法，自行实现[微信适配层](agent-harness/WECHAT.md#参考与致谢)。运行时无需安装 CLI-Anything 插件。仍可通过 `./wx-hermes` 和 `./cli-anything-wechat` 使用命令行。
+
+项目自有代码按 [MIT](LICENSE) 授权。© 2026 WeChat Bot Contributors。
+
+本仓库不分发微信客户端、Podman 镜像、Codex、Qt 或 PyQt。第三方软件适用各自的条款，参阅 [PyQt 许可说明](https://www.riverbankcomputing.com/commercial/license-faq)。`desktop/prepare.sh` 使用本机官方客户端构建镜像，请勿上传镜像或客户端压缩包。
