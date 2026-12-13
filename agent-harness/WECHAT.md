@@ -89,7 +89,9 @@
 | 可选 | `selected` | 每个 `Q` 只能领取一次。最后一个问题被领取后回到空闲。 |
 | 任意 | `discard` 或 `chat` | 取消本批判断，清空候选并回到空闲。迟到的结果不再生效。 |
 
-[bridge()](cli_anything/wechat/core/ask.py) 负责与桌面通信和调度模型任务。桌面领取问题时，`IntentBatch` 截取该问题之前的原文。[AskWatch](cli_anything/wechat/utils/ask.py) 负责核对可见消息、合并补充和发送。分类期间先到的答案仍按原问题编号暂存。修改这条路径时，先运行[批次转换测试](cli_anything/wechat/tests/test_batch_context.py)和[并发测试](cli_anything/wechat/tests/test_intent_races.py)。
+[bridge()](cli_anything/wechat/core/ask.py) 核对群绑定，管理线程池并按顺序读取事件。每条连接有一个 `HostEvents` 实例，负责分发事件、调度模型任务和更新监听状态。[协议模块](cli_anything/wechat/core/protocol.py) 校验初始报文、问题编号、补充和图片。桌面领取问题时，`IntentBatch` 截取该问题之前的原文。
+
+[AskWatch](cli_anything/wechat/utils/ask.py) 负责核对可见消息、合并补充和发送。分类期间先到的答案仍按原问题编号暂存。修改这条路径时，先运行[批次转换测试](cli_anything/wechat/tests/test_batch_context.py)和[并发测试](cli_anything/wechat/tests/test_intent_races.py)。
 
 ### 回复队列与取消
 

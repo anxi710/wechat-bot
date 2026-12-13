@@ -1,4 +1,4 @@
-"""Private desktop protocol for a question and bounded same-group text context."""
+"""Coordinate desktop events, group history and model calls for one connection."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -23,6 +23,13 @@ from .web import public_query, sourced_reply, supplemental
 from .request import LIMIT, Refused, Request, checked, encode_json, now, packet
 
 PHOTO_ERROR = "这组图我没能完整读到。请把照片连续发完再提问，每组最多 9 张，单张不超过 12 MiB。"
+STOP_REASONS = {
+    "uncertain": "发送状态不明，请核对群内回显和输入框。不会重试。",
+    "stop": "微信窗口或群聊状态变化，监听已停止。",
+    "window": "群标题、焦点或窗口已变化，监听已停止。",
+    "history": "无法确认原群消息仍然连续，监听已停止。",
+    "expired": "等待超时或桌面暂停，监听已停止。",
+}
 
 
 def model_text(proc, cancel, request, **context):
@@ -119,136 +126,172 @@ def admitted(times):
     return True
 
 
-def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=None):
-    start = read_ready(proc.stdout)
-    if anchor and group_tag(anchor["container"], start["binding"]) != anchor["tag"]:
-        raise Refused("原群记录与本次绑定不符。")
-    log = GroupLog(anchor["container"] if anchor else container, start["binding"])
-    memory = DailyMemory(log)
-    recovery = Recovery(recovery_path, log.path.stem)
-    awake = start["awake"]
-    if start["history"]:
-        connection, awake = recovery.restore(proc, log, start["baseline"], awake)
-    else:
-        connection = ""
-        log.sync(start["baseline"])
-    session = ChatSession(awake)
-    del start
-    sent = skipped = 0
-    calls, routes = deque(), deque()
-    jobs = AnswerJobs()
-    intents = IntentBatch(parse)
-    detail = connection + f"近 6 小时可用 {len(memory.context(local_time())[0])} 条原文"
-    status(session.status, sent, skipped, detail)
-    # Keep recording new text while the model answers an earlier question.
-    with ThreadPoolExecutor(max_workers=3) as model:
+class HostEvents:
+    """Dispatch one desktop connection in order while model calls run in the pool."""
+
+    def __init__(self, proc, pool, status, heartbeat, log, recovery_path):
+        self.proc = proc
+        self.pool = pool
+        self.status = status
+        self.heartbeat = heartbeat
+        self.log = log
+        self.memory = DailyMemory(log)
+        self.recovery = Recovery(recovery_path, log.path.stem)
+        self.jobs = AnswerJobs()
+        self.intents = IntentBatch(parse)
+        self.answer_times = deque()
+        self.route_times = deque()
+        self.sent = self.skipped = 0
+
+    def report(self, state):
+        self.status(state, self.sent, self.skipped, self.detail)
+
+    def start(self, ready):
+        awake = ready["awake"]
+        if ready["history"]:
+            self.connection, awake = self.recovery.restore(self.proc, self.log, ready["baseline"], awake)
+        else:
+            self.connection = ""
+            self.log.sync(ready["baseline"])
+        self.session = ChatSession(awake)
+        self.detail = self.connection + f"近 6 小时可用 {len(self.memory.context(local_time())[0])} 条原文"
+        self.report(self.session.status)
+        self.schedule_maintenance(local_time())
+
+    def schedule_maintenance(self, instant):
+        self.period = slot(instant)
+        self.maintenance = self.pool.submit(self.memory.maintain, instant, self.proc)
+
+    def tick(self):
+        if self.heartbeat:
+            self.heartbeat()
         instant = local_time()
-        period = slot(instant)
-        maintenance = model.submit(memory.maintain, instant, proc)
-        while True:
-            data = read(proc.stdout)
-            kind = data.get("event")
-            key = data.get("id")
-            if kind in ("chat", "discard"):
+        if self.maintenance.done() and slot(instant) != self.period:
+            self.schedule_maintenance(instant)
+        if self.maintenance.done() and self.maintenance.exception():
+            self.report("摘要失败，保留原文并继续监听")
+
+    def route(self, data):
+        if not self.session.awake:
+            raise Refused("会话判断批次无效。")
+        context = self.intents.begin(data.get("lines"), self.jobs.pending_ids, *self.memory.context(local_time()))
+        if context is None or not admitted(self.route_times):
+            return
+        parent = self.jobs.parent_text(data["parent"])
+        self.session.mark_answer(context)
+        self.intents.submit(self.pool, classify, self.proc, context, parent)
+        if not self.jobs.pending_ids:
+            self.report("判断是否需要接话")
+
+    def select(self, key):
+        if not self.jobs.can_add(key) or not self.session.awake:
+            raise Refused("待接话的消息已变化。")
+        question, text, history, memories = self.intents.select(key)
+        self.jobs.register(key, question, text, history, memories, self.session, inferred=True)
+
+    def record_message(self, data, key):
+        text = checked(data["text"])
+        offset = self.recovery.offset(data) if data["event"] == "resume" else 0
+        if key is not None:
+            question = parse_numbered_question(text, key, standby=not self.session.awake)
+            if not question or not self.jobs.can_add(key):
+                raise Refused("原群问题序号或正文不符。")
+            history, memories = self.memory.context(local_time())
+            if offset:
+                history = self.recovery.consume(history, offset)
+            self.jobs.register(key, question, text, history, memories, self.session, recovered=bool(offset))
+        record = self.log.tail(offset)[0] if offset else self.log.append(text, request_id=key)
+        if key:
+            self.recovery.add(key, record, offset)
+
+    def ask(self, data, key):
+        task = self.jobs.begin(key)
+        details = checked_details(data.get("details", []))
+        limited = not admitted(self.answer_times)
+        self.detail = self.connection + f"最近一问附带 {len(task.history)} 条原文、{len(task.memories)} 条摘要要点"
+        try:
+            photos = checked_photos(data.get("photos", []))
+        except Refused:
+            # Do not ask a text-only model to infer a missing album.
+            send(self.proc.stdin, id=key, answer=None if limited else reply(PHOTO_ERROR))
+            return
+        if photos:
+            self.detail += f"、{len(photos)} 张图片"
+        if details:
+            self.detail += f"、{len(details)} 条补充"
+        if task.recovered:
+            self.detail += " · 断线补答"
+        self.report("模型回答中")
+        self.jobs.submit(self.pool, deliver, self.proc, limited, photos, details)
+
+    def prepare_write(self, key):
+        if key:
+            # Retire replay eligibility before the desktop gets permission to write.
+            self.jobs.require_write(key)
+            self.recovery.retire(key)
+            send(self.proc.stdin, write=key)
+        self.report("正在核对原群")
+
+    def finish(self, key, *, sent):
+        self.jobs.finish(key)
+        if sent:
+            self.sent += 1
+            self.session.confirm(key)
+        else:
+            self.recovery.retire(key)
+            self.skipped += 1
+        self.report("模型回答中" if sent and self.jobs.busy else self.session.status)
+
+    def dispatch(self, data):
+        kind = data.get("event")
+        key = data.get("id")
+        match kind:
+            case "chat" | "discard":
                 if kind == "chat":
-                    session = ChatSession(data["awake"])
-                    recovery.chat(session.awake)
-                intents.discard()
-            elif kind == "route":
-                if not session.awake:
-                    raise Refused("会话判断批次无效。")
-                context = intents.begin(data.get("lines"), jobs.pending_ids, *memory.context(local_time()))
-                if context is not None and admitted(routes):
-                    parent = jobs.parent_text(data["parent"])
-                    session.mark_answer(context)
-                    intents.submit(model, classify, proc, context, parent)
-                    if not jobs.pending_ids:
-                        status("判断是否需要接话", sent, skipped, detail)
-            elif kind == "labels":
-                labels = intents.labels()
-                send(proc.stdin, labels=labels)
-                if labels is not None and not jobs.pending_ids:
-                    status(session.status, sent, skipped, detail)
-            elif kind == "selected":
-                if not jobs.can_add(key) or not session.awake:
-                    raise Refused("待接话的消息已变化。")
-                question, text, history, memories = intents.select(key)
-                jobs.register(key, question, text, history, memories, session, inferred=True)
-            elif kind == "cancel":
-                jobs.cancel(key)
-            elif kind == "resumed":
-                recovery.resumed()
-            elif kind == "tick":
-                if heartbeat:
-                    heartbeat()
-                instant = local_time()
-                if maintenance.done() and slot(instant) != period:
-                    period = slot(instant)
-                    maintenance = model.submit(memory.maintain, instant, proc)
-                if maintenance.done() and maintenance.exception():
-                    status("摘要失败，保留原文并继续监听", sent, skipped, detail)
-            elif kind in ("line", "resume"):
-                text = checked(data["text"])
-                offset = recovery.offset(data) if kind == "resume" else 0
-                if key is not None:
-                    question = parse_numbered_question(text, key, standby=not session.awake)
-                    if not question or not jobs.can_add(key):
-                        raise Refused("原群问题序号或正文不符。")
-                    history, memories = memory.context(local_time())
-                    if offset:
-                        history = recovery.consume(history, offset)
-                    jobs.register(key, question, text, history, memories, session, recovered=bool(offset))
-                record = log.tail(offset)[0] if offset else log.append(text, request_id=key)
-                if key:
-                    recovery.add(key, record, offset)
-            elif kind == "ask":
-                task = jobs.begin(key)
-                details = checked_details(data.get("details", []))
-                limited = not admitted(calls)
-                detail = connection + f"最近一问附带 {len(task.history)} 条原文、{len(task.memories)} 条摘要要点"
-                try:
-                    photos = checked_photos(data.get("photos", []))
-                except Refused:
-                    # Do not ask a text-only model to infer a missing album.
-                    send(proc.stdin, id=key, answer=None if limited else reply(PHOTO_ERROR))
-                    continue
-                if photos:
-                    detail += f"、{len(photos)} 张图片"
-                if details:
-                    detail += f"、{len(details)} 条补充"
-                if task.recovered:
-                    detail += " · 断线补答"
-                status("模型回答中", sent, skipped, detail)
-                jobs.submit(model, deliver, proc, limited, photos, details)
-                del task, photos, data
-            elif kind == "sync":
-                log.sync(data["baseline"])
-                status("已重新核对原群，等待新指令", sent, skipped, detail)
-            elif kind in ("sent", "skip"):
-                jobs.finish(key)
-                if kind == "sent":
-                    sent += 1
-                    session.confirm(key)
-                else:
-                    recovery.retire(key)
-                    skipped += 1
-                busy = kind == "sent" and jobs.busy
-                status("模型回答中" if busy else session.status, sent, skipped, detail)
-            elif kind == "writing":
-                if key:
-                    jobs.require_write(key)
-                    recovery.retire(key)
-                    send(proc.stdin, write=key)
-                status("正在核对原群", sent, skipped, detail)
-            else:
-                errors = {
-                    "uncertain": "发送状态不明，请核对群内回显和输入框。不会重试。",
-                    "stop": "微信窗口或群聊状态变化，监听已停止。",
-                    "window": "群标题、焦点或窗口已变化，监听已停止。",
-                    "history": "无法确认原群消息仍然连续，监听已停止。",
-                    "expired": "等待超时或桌面暂停，监听已停止。",
-                }
-                raise Refused(errors.get(kind, "监听数据格式不符。"))
+                    self.session = ChatSession(data["awake"])
+                    self.recovery.chat(self.session.awake)
+                self.intents.discard()
+            case "route":
+                self.route(data)
+            case "labels":
+                labels = self.intents.labels()
+                send(self.proc.stdin, labels=labels)
+                if labels is not None and not self.jobs.pending_ids:
+                    self.report(self.session.status)
+            case "selected":
+                self.select(key)
+            case "cancel":
+                self.jobs.cancel(key)
+            case "resumed":
+                self.recovery.resumed()
+            case "tick":
+                self.tick()
+            case "line" | "resume":
+                self.record_message(data, key)
+            case "ask":
+                self.ask(data, key)
+            case "sync":
+                self.log.sync(data["baseline"])
+                self.report("已重新核对原群，等待新指令")
+            case "sent" | "skip":
+                self.finish(key, sent=kind == "sent")
+            case "writing":
+                self.prepare_write(key)
+            case _:
+                raise Refused(STOP_REASONS.get(kind, "监听数据格式不符。"))
+
+
+def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=None):
+    ready = read_ready(proc.stdout)
+    if anchor and group_tag(anchor["container"], ready["binding"]) != anchor["tag"]:
+        raise Refused("原群记录与本次绑定不符。")
+    log = GroupLog(anchor["container"] if anchor else container, ready["binding"])
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        events = HostEvents(proc, pool, status, heartbeat, log, recovery_path)
+        events.start(ready)
+        del ready
+        while True:
+            events.dispatch(read(proc.stdout))
 
 
 def host(container):
