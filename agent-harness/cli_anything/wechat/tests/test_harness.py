@@ -143,7 +143,7 @@ class HarnessTests(unittest.TestCase):
                 launch.return_value.returncode = code
                 launch.return_value.communicate.return_value = (
                     stream(guard, assistant(type="text", text=text), OK | dict(result=text)), None)
-                ask.deliver(child, "id", "测试", [], [], False, (), None, (), False, False, {})
+                ask.deliver(child, "id", ask.Question("测试", [], [], {}), False, (), None, ())
             exa.assert_not_called()
             self.assertEqual(launch.call_count, 2)
             self.assertEqual(child.stdin.getvalue(), stream(dict(id="id", answer=None))*2)

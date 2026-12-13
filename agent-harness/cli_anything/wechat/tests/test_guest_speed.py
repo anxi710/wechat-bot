@@ -40,10 +40,10 @@ class TimingTests(test_recall.WatchCase):
             self.assertIn(w.timer.start.call_args.args[0], (400, 401))
             clock.return_value = 100.399
             w.advance()
-            self.assertIsNone(w.answer)
+            self.assertIsNone(w.tasks.answer)
             clock.return_value = 100.401
             w.advance()
-            self.assertEqual(w.answer, "你好")
+            self.assertEqual(w.tasks.answer, "你好")
             w.timer.start.assert_called_with(1)
             w.snapshot.return_value = test_recall.items(["甲", "乙", "@hermes /chat", "/stop"])
             w.advance()

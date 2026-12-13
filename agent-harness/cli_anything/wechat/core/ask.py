@@ -1,7 +1,6 @@
 """Private desktop protocol for a question and bounded same-group text context."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
 import base64
 import json
 import os
@@ -15,6 +14,7 @@ from .harness import HARNESS, PROVIDER, check_host
 from .group_log import GroupLog, HISTORY_LIMIT, group_tag, read_anchor
 from .intent import IntentBatch, MAX_BATCH, valid_labels
 from .identity import BOT_NAME, DISPLAY, HEADER
+from .jobs import AnswerJobs, MAX_PENDING, Question
 from .memory import DailyMemory, atomic_write, digest, local_time, slot
 from .voice import farewell, greeting
 from .web import public_query, sourced_reply, supplemental
@@ -39,7 +39,6 @@ PHOTO_LIMIT = 12*1024*1024
 ALBUM_LIMIT = 40*1024*1024
 MAX_PHOTOS = 9
 MAX_LINE = ALBUM_LIMIT*4//3+4096
-MAX_PENDING = 10
 MAX_DETAILS = 6
 DETAIL = re.compile(r"(?:补充(?:一下|一句|说)?|更正|纠正|勘误|说错了|打错了|刚才说错|应该是|我说的(?:是|那个)|"
                     r"我的意思是|我是指|指的是|具体是|是这几(?:个|位)|就是这几(?:个|位)|还有这(?:个|张|些)|"
@@ -262,13 +261,15 @@ def generate(text, process, history, photos=(), memories=(), cancel=None, detail
     return web_reply(query, model_text(process, cancel, search), on_search)
 
 
-def deliver(proc, key, text, history, memories, limited, photos, cancel, details, recovered, inferred, session):
+def deliver(proc, key, question, limited, photos, cancel, details):
+    session = question.session
     answer = None
     searched = []
     if not limited:
         try:
-            answer = generate(text, proc, history, photos, memories, cancel, details, recovered,
-                              inferred=inferred, public_topic=session.get("topic", ""), on_search=searched.append)
+            answer = generate(question.text, proc, question.history, photos, question.memories, cancel, details,
+                              question.recovered, inferred=question.inferred,
+                              public_topic=session.get("topic", ""), on_search=searched.append)
         except Refused:
             pass
     if proc.poll() is None:
@@ -440,14 +441,14 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
     ready = "就绪" if start["awake"] else "待唤醒"
     del start
     sent = skipped = 0
-    calls, pending, routes = deque(), {}, deque()
+    calls, routes = deque(), deque()
+    jobs = AnswerJobs()
     intents = IntentBatch(parse)
     session = {}
     detail = connection + f"近 6 小时可用 {len(memory.context(local_time())[0])} 条原文"
     status(ready, sent, skipped, detail)
     # Keep recording new text while the model answers an earlier question.
     with ThreadPoolExecutor(max_workers=3) as model:
-        job = running = None
         instant = local_time()
         period = slot(instant)
         maintenance = model.submit(memory.maintain, instant, proc)
@@ -464,28 +465,27 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
             elif kind == "route":
                 if ready != "就绪":
                     raise Refused("会话判断批次无效。")
-                context = intents.begin(data.get("lines"), pending, *memory.context(local_time()))
+                context = intents.begin(data.get("lines"), jobs.pending, *memory.context(local_time()))
                 if context is not None and admitted(routes):
-                    parent = pending.get(data["parent"], ("",))[0]
+                    parent = jobs.pending.get(data["parent"])
                     previous = session.get("answer")
                     if previous and context.count(previous) == 1:
                         context[context.index(previous)] = f"{DISPLAY} 上次已确认的回答：" + previous
-                    intents.submit(model, classify, proc, context, parent)
-                    if not pending:
+                    intents.submit(model, classify, proc, context, parent.text if parent else "")
+                    if not jobs.pending:
                         status("判断是否需要接话", sent, skipped, detail)
             elif kind == "labels":
                 labels = intents.labels()
                 send(proc.stdin, labels=labels)
-                if labels is not None and not pending:
+                if labels is not None and not jobs.pending:
                     status(ready, sent, skipped, detail)
             elif kind == "selected":
-                if key in pending or len(pending) >= MAX_PENDING or ready != "就绪":
+                if not jobs.can_add(key) or ready != "就绪":
                     raise Refused("待接话的消息已变化。")
                 question, text, snapshot, end, notes = intents.select(key)
-                pending[key] = (question, prior(text, snapshot, end), notes, False, True, session)
+                jobs.pending[key] = Question(question, prior(text, snapshot, end), notes, session, inferred=True)
             elif kind == "cancel":
-                if running is not None and data["id"] == running:
-                    cancel.set()
+                jobs.cancel(key)
             elif kind == "tick":
                 if heartbeat:
                     heartbeat()
@@ -506,7 +506,7 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                     standby = ready == "待唤醒"
                     question = parse(text, standby=standby)
                     if (not question or not re.fullmatch("[a-f0-9]{32}", key)
-                            or key in pending or len(pending) >= MAX_PENDING):
+                            or not jobs.can_add(key)):
                         raise Refused("原群问题序号或正文不符。")
                     history, memories = memory.context(local_time())
                     if offset:
@@ -514,15 +514,13 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                             raise Refused("补答记录已改变。")
                         history = history[:-offset]
                         batch[-offset] = None
-                    pending[key] = (question, prior(text, history), memories, bool(offset), False,
-                                    {} if standby else session)
+                    jobs.pending[key] = Question(question, prior(text, history), memories,
+                                                 {} if standby else session, recovered=bool(offset))
                 record = log.tail(offset)[0] if offset else log.append(text, request_id=key)
                 if key:
                     recovery.add(key, record, offset)
             elif kind == "ask":
-                if job and not job.done():
-                    raise Refused("上一个问题还未结束。")
-                question, history, memories, recovered, inferred, conversation = pending[key]
+                task = jobs.begin(key)
                 details = data.get("details", [])
                 if not isinstance(details, list) or len(details) > MAX_DETAILS:
                     raise Refused("问题补充不符合要求。")
@@ -530,8 +528,7 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                 if not all(details):
                     raise Refused("问题补充不符合要求。")
                 limited = not admitted(calls)
-                detail = connection + f"最近一问附带 {len(history)} 条原文、{len(memories)} 条摘要要点"
-                running, cancel = key, Event()
+                detail = connection + f"最近一问附带 {len(task.history)} 条原文、{len(task.memories)} 条摘要要点"
                 try:
                     photos = checked_photos(data.get("photos", []))
                 except Refused:
@@ -542,17 +539,16 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                     detail += f"、{len(photos)} 张图片"
                 if details:
                     detail += f"、{len(details)} 条补充"
-                if recovered:
+                if task.recovered:
                     detail += " · 断线补答"
                 status("模型回答中", sent, skipped, detail)
-                job = model.submit(deliver, proc, running, question, history, memories, limited, photos, cancel,
-                                   details, recovered, inferred, conversation)
-                del question, history, memories, photos, data
+                jobs.submit(model, deliver, proc, limited, photos, details)
+                del task, photos, data
             elif kind == "sync":
                 log.sync(data["baseline"])
                 status("已重新核对原群，等待新指令", sent, skipped, detail)
             elif kind in ("sent", "skip"):
-                pending.pop(key, None)
+                jobs.finish(key)
                 if kind == "sent":
                     sent += 1
                     # Only an echoed answer can supply a public topic for follow-ups.
@@ -564,12 +560,11 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                 else:
                     recovery.retire(key)
                     skipped += 1
-                busy = kind == "sent" and running in pending and job and not job.done()
+                busy = kind == "sent" and jobs.busy
                 status("模型回答中" if busy else ready, sent, skipped, detail)
             elif kind == "writing":
                 if key:
-                    if key != running or key not in pending:
-                        raise Refused("准备写入的问题序号不符。")
+                    jobs.require_write(key)
                     recovery.retire(key)
                     send(proc.stdin, write=key)
                 status("正在核对原群", sent, skipped, detail)

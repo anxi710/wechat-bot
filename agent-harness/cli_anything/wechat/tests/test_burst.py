@@ -1,11 +1,11 @@
-from collections import deque
 import unittest
 from unittest.mock import Mock, patch
 
 from cli_anything.wechat.core.ask import ChatWindow, supplement
 from cli_anything.wechat.core.intent import Candidates
 from cli_anything.wechat.core.request import Refused, now
-from cli_anything.wechat.utils.ask import AskWatch, gap_boundary
+from cli_anything.wechat.utils.ask import AskWatch, emit_event, gap_boundary
+from cli_anything.wechat.utils.replies import Phase, ReplyQueue
 from cli_anything.wechat.utils.watch import row_keys
 
 
@@ -24,19 +24,15 @@ class BurstTests(unittest.TestCase):
         w.rows = keys(["早", "上", "好"])
         w.chat = ChatWindow()
         w.desktop = Mock(simulate=False)
-        w.queue = deque()
-        w.before_chat = set()
+        w.tasks = ReplyQueue(emit_event)
         w.candidates = Candidates()
-        w.answer = None
-        w.additions = {}
-        w.revising = w.cancelling = False
         w.report = w.held = None
         w.reporting = w.cancel_report = False
         w.connected = True
         w.sequence = w.since_sync = 0
         w.fast_until = 0
         w.clicked = w.wrote = w.dirty = False
-        w.active = w.rebuilding = None
+        w.rebuilding = None
         w.inserts = []
         w.plain = lambda r: True
         self.pipe = self.enterContext(patch("cli_anything.wechat.utils.ask.send"))
@@ -77,7 +73,7 @@ class BurstTests(unittest.TestCase):
             self.assertTrue(w.refresh())
         Pages.restore.assert_called_once()
         self.assertTrue(w.refresh())
-        self.assertEqual([t for _, t, _, _ in w.queue],
+        self.assertEqual([t for _, t, _, _ in w.tasks.rows],
                          ["@hermes /chat", "/ask 第一问", "/ask 第二问", "/ask 第三问"])
         self.assertEqual([e["text"] for e in self.events("line")],
                          ["@hermes /chat", "/ask 第一问", "/ask 第二问"]+current)
@@ -92,17 +88,17 @@ class BurstTests(unittest.TestCase):
         w.backfill = Mock(return_value=None)
         self.assertTrue(w.refresh())
         self.assertEqual(len(self.events("sync")), 1)
-        self.assertFalse(self.events("chat") or w.queue or w.chat.until)
+        self.assertFalse(self.events("chat") or w.tasks.rows or w.chat.until)
 
     def test_fifty_messages_keep_every_line_and_skip_quoted_commands(self):
         w = self.w
         w.ingest("@hermes /chat", False)
-        self.assertFalse(w.queue)
+        self.assertFalse(w.tasks.rows)
         batch = ["@hermes /chat"] + [f"插话{i}" for i in range(50)] + ["/ask 新问题"]
         w.snapshot = Mock(return_value=items(["上", "好"] + batch))
         self.assertTrue(w.refresh())
         self.assertTrue(w.refresh())
-        self.assertEqual(len(w.queue), 2)
+        self.assertEqual(len(w.tasks.rows), 2)
         self.assertEqual([e["text"] for e in self.events("line")], batch)
 
     def test_restore_one_photo_two_questions_and_names_without_pinging(self):
@@ -111,11 +107,11 @@ class BurstTests(unittest.TestCase):
         w.items = items(["旧甲", "旧乙"]+gap)
         w.rows = w.visible(w.items)
         w.resume(gap, len(w.rows))
-        self.assertEqual([item[1] for item in w.queue], [gap[1], gap[3]])
+        self.assertEqual([item[1] for item in w.tasks.rows], [gap[1], gap[3]])
         self.assertTrue(w.source())
         self.assertEqual([e["offset"] for e in self.events("resume")], [3, 1])
         self.assertFalse(self.events("line") or self.events("chat"))
-        self.assertEqual(supplement(w.additions[w.queue[0][-1]][0][1]), "是这几个人 张三 李四")
+        self.assertEqual(supplement(w.tasks.additions[w.tasks.rows[0][-1]][0][1]), "是这几个人 张三 李四")
         self.assertEqual(w.sequence, len(w.items))
         with self.assertRaises(Refused):
             w.resume(gap[:-1]+["/ask 被改过"], len(w.rows))
@@ -126,7 +122,7 @@ class BurstTests(unittest.TestCase):
         w.items = items(["甲", "乙"] + gap)
         w.rows = w.visible(w.items)
         w.resume(gap, len(w.rows), singles=[3,5])
-        self.assertEqual([q[1] for q in w.queue], [gap[0],gap[2]])
+        self.assertEqual([q[1] for q in w.tasks.rows], [gap[0],gap[2]])
         self.assertEqual([e["offset"] for e in self.events("resume")], [5,3])
         self.assertFalse(self.events("chat") or w.chat.until)
         self.assertTrue(w.source())
@@ -139,28 +135,29 @@ class BurstTests(unittest.TestCase):
         w.chat.accept("@hermes /chat", now())
         self.assertFalse(w.attach("补充一下明天"))
         w.ingest("/ask 这张图在哪拍的？", True)
-        w.active = w.queue[0][-1]
+        w.tasks.begin()
         for text in ("Image", "我说的是第二张", "/ask 补充一下，按时间排序"):
             w.ingest(text, True)
         self.decide("D")
         self.assertEqual(len(self.events("cancel")), 1)
-        self.assertEqual(len(w.additions[w.active]), 3)
-        self.assertTrue(w.revising)
+        self.assertEqual(len(w.tasks.additions[w.tasks.active]), 3)
+        self.assertIs(w.tasks.phase, Phase.REVISING)
         for text in ("普通聊天", "引用：补充一下", "补充一下@所有人", "更正 /stop", "指的是哪个？"):
             w.ingest(text, True)
         self.decide("-Q")
-        self.assertEqual(len(w.additions[w.active]), 3)
+        self.assertEqual(len(w.tasks.additions[w.tasks.active]), 3)
         w.ingest("/ask 明天会下雨吗？", True)
-        self.assertEqual([r[1] for r in w.queue], ["/ask 这张图在哪拍的？", "指的是哪个？", "/ask 明天会下雨吗？"])
+        self.assertEqual([r[1] for r in w.tasks.rows], ["/ask 这张图在哪拍的？", "指的是哪个？", "/ask 明天会下雨吗？"])
         w.ingest("/stop", True)
-        self.assertTrue(w.cancelling)
+        self.assertTrue(w.tasks.cancelling)
         self.assertFalse(w.chat.until)
 
     def test_cancel_before_send_only_clears_our_own_verified_draft(self):
         w = self.w
         w.wrote = True
-        w.draft, w.active = "未发出的草稿", "id"
-        w.queue.append((1, "/ask 题", now(), w.active))
+        w.draft = "未发出的草稿"
+        w.tasks.append((1, "/ask 题", now(), "id"))
+        w.tasks.begin()
         w.chat.accept("@hermes /chat", now())
         w.edit = Mock()
         w.timer = Mock()
@@ -173,37 +170,37 @@ class BurstTests(unittest.TestCase):
         w.advance()
         w.edit.set_text_contents.assert_called_once_with("")
         w.desktop.click.assert_not_called()
-        self.assertEqual([t for _, t, _, _ in w.queue], ["/stop"])
+        self.assertEqual([t for _, t, _, _ in w.tasks.rows], ["/stop"])
         self.assertFalse(w.chat.until)
 
     def test_implicit_only_live_when_awake_and_corrections_merge(self):
         w = self.w
         for text in ("hermes 你觉得呢？", "帮我查一下天气", "唉 你这次没说到点上"):
             w.ingest(text, True)
-        self.assertFalse(w.queue)
+        self.assertFalse(w.tasks.rows)
         w.chat.accept("@hermes /chat", now()-30)
         until = w.chat.until
         w.ingest("唉 你这次没说到点上", True, recovered=1)
-        self.assertFalse(w.queue)
+        self.assertFalse(w.tasks.rows)
         w.ingest("帮我查一下最近发的游记", True)
         w.ingest("只看最近半年", True)
         w.ingest("预算两千", True)
-        self.assertFalse(w.queue)
+        self.assertFalse(w.tasks.rows)
         self.decide("QDD")
-        self.assertEqual(len(w.queue), 1)
-        self.assertEqual(len(w.additions[w.queue[0][-1]]), 2)
+        self.assertEqual(len(w.tasks.rows), 1)
+        self.assertEqual(len(w.tasks.additions[w.tasks.rows[0][-1]]), 2)
         self.assertEqual(until, w.chat.until)
         w.ingest("hermes 你觉得呢？", True)
         self.assertGreater(w.chat.until, until)
-        self.assertEqual(len(w.queue), 2)
+        self.assertEqual(len(w.tasks.rows), 2)
 
     def test_standby_questions_are_independent_and_help_is_addressed_only(self):
         w = self.w
         first, second = "@hermes /ask 明天去哪？", "@hermes\u2005/ask 只看周末"
         for text in (first, "/help", "帮忙说说", "/ask 追问", second, "hermes 你好"):
             w.ingest(text, True)
-        self.assertEqual([r[1] for r in w.queue], [first, second])
-        self.assertFalse(w.additions or w.candidates or w.chat.until or w.report or self.events("chat"))
+        self.assertEqual([r[1] for r in w.tasks.rows], [first, second])
+        self.assertFalse(w.tasks.additions or w.candidates or w.chat.until or w.report or self.events("chat"))
         w.ingest("@hermes /help", True)
         self.assertEqual(w.report[1], "@hermes /help")
         self.assertFalse(w.chat.until)
@@ -223,9 +220,9 @@ class BurstTests(unittest.TestCase):
         w.ingest("@hermes /chat", True)
         self.assertFalse(w.chat.until or self.events("chat"))
         self.assertEqual(len(self.events("skip")), 1)
-        w.queue.popleft()
+        w.tasks.finish()
         w.ingest("/ask 继续", True)
-        self.assertEqual(len(w.queue), 9)
+        self.assertEqual(len(w.tasks.rows), 9)
         w.ingest("@hermes /chat", True)
         self.assertTrue(w.chat.until)
         self.assertEqual([e["awake"] for e in self.events("chat")], [True])
@@ -233,16 +230,16 @@ class BurstTests(unittest.TestCase):
     def test_chat_details_do_not_modify_a_pending_single(self):
         w = self.w
         w.ingest("@hermes /ask 周末去哪玩？", True)
-        w.active = w.queue[0][-1]
+        w.tasks.begin()
         w.ingest("@hermes /chat", True)
         w.ingest("限定西湖区", True)
         self.decide("D")
         self.assertIsNone(self.events("route")[-1]["parent"])
-        self.assertFalse(w.additions or w.revising or self.events("cancel"))
+        self.assertFalse(w.tasks.additions or w.tasks.phase is Phase.REVISING or self.events("cancel"))
         w.ingest("/ask 有什么餐厅", True)
         w.ingest("限西湖区", True)
         self.decide("D")
-        self.assertEqual(list(w.additions), [w.queue[-1][-1]])
+        self.assertEqual(list(w.tasks.additions), [w.tasks.rows[-1][-1]])
 
     def test_overflow_cannot_attach_to_previous_question(self):
         w = self.w
@@ -252,8 +249,8 @@ class BurstTests(unittest.TestCase):
         for text in ("帮我规划一次旅行", "长辈膝盖不好"):
             w.ingest(text, True)
         self.decide("QD")
-        self.assertFalse(w.additions)
-        self.assertEqual(len(w.queue), 10)
+        self.assertFalse(w.tasks.additions)
+        self.assertEqual(len(w.tasks.rows), 10)
 
     def test_stop_and_rebase_drop_interpretation(self):
         w = self.w

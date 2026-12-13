@@ -7,6 +7,7 @@ from cli_anything.wechat.core import ask as host
 from cli_anything.wechat.core.request import Refused, now
 from cli_anything.wechat.tests.test_recall import NOTICE, QUESTION, WatchCase, items
 from cli_anything.wechat.utils import ask
+from cli_anything.wechat.utils.replies import Phase
 
 
 class IntentRaceTests(WatchCase):
@@ -18,7 +19,7 @@ class IntentRaceTests(WatchCase):
             w.advance()
             w.advance()
         self.assertFalse(w.chat.until)
-        self.assertEqual([row[1] for row in w.queue], [None, text])
+        self.assertEqual([row[1] for row in w.tasks.rows], [None, text])
         self.assertEqual(len(self.events("chat")), 1)
         self.assertFalse(self.events("skip"))
         self.assertTrue(self.events("line")[0]["id"])
@@ -37,40 +38,40 @@ class IntentRaceTests(WatchCase):
         w = self.w
         self.show(["甲", "乙", QUESTION, "闲聊", "/ask 去哪吃饭？", "预算500元"])
         self.classify({"闲聊": "-", "预算500元": "D"})
-        first, second = w.queue
-        self.assertNotIn(first[-1], w.additions)
-        self.assertEqual([t for _, t, _ in w.additions[second[-1]]], ["预算500元"])
+        first, second = w.tasks.rows
+        self.assertNotIn(first[-1], w.tasks.additions)
+        self.assertEqual([t for _, t, _ in w.tasks.additions[second[-1]]], ["预算500元"])
 
     def test_late_selection_keeps_the_most_recent_question_as_parent(self):
         w = self.w
         self.show(["甲", "乙", "去哪吃饭？", QUESTION, "预算500元"])
         self.classify({"去哪吃饭？": "Q", "预算500元": "D"})
         w.ingest("/ask 补充一下只看周六", True)
-        parent = next(key for _, text, _, key in w.queue if text == QUESTION)
-        self.assertEqual(set(w.additions), {parent})
-        self.assertEqual([t for _, t, _ in w.additions[parent]], ["预算500元", "/ask 补充一下只看周六"])
+        parent = next(key for _, text, _, key in w.tasks.rows if text == QUESTION)
+        self.assertEqual(set(w.tasks.additions), {parent})
+        self.assertEqual([t for _, t, _ in w.tasks.additions[parent]], ["预算500元", "/ask 补充一下只看周六"])
 
     def test_answer_before_labels_and_stop_before_delivery(self):
         w = self.w
         screen = ["甲", "乙", QUESTION, "预算500元"]
         self.show(screen)
-        w.active = key = w.queue[0][-1]
+        key = w.tasks.begin()
         with patch.object(ask, "now", return_value=now()+2):
             self.assertTrue(w.route())
         with patch.object(ask, "read", side_effect=[{"id": key, "answer": "旧答案"}, {"labels": "D"}]):
             self.assertFalse(w.route())
-        self.assertTrue(w.revising)
+        self.assertIs(w.tasks.phase, Phase.REVISING)
         w.snapshot.return_value = items(screen + ["/stop", "@hermes /chat"])
         w.advance()
-        self.assertFalse(w.held or w.active or w.revising or w.cancelling or self.events("writing"))
-        self.assertNotIn(key, [entry[-1] for entry in w.queue])
+        self.assertFalse(w.held or w.tasks.active or w.tasks.phase is Phase.REVISING or w.tasks.cancelling or self.events("writing"))
+        self.assertNotIn(key, [entry[-1] for entry in w.tasks.rows])
         w.desktop.click.assert_not_called()
 
     def test_status_cannot_release_an_answer_while_a_detail_is_being_classified(self):
         w = self.w
         screen = ["甲", "乙", QUESTION, "预算500元"]
         self.show(screen)
-        w.active = key = w.queue[0][-1]
+        key = w.tasks.begin()
         w.expires = now()+100
         with patch.object(ask, "now", return_value=now()+2):
             self.assertTrue(w.route())
@@ -80,13 +81,13 @@ class IntentRaceTests(WatchCase):
         with patch.object(ask, "read", return_value={"write": key}):
             w.advance()
         self.assertTrue(w.reporting)
-        self.assertEqual(w.answer, "旧答案")
+        self.assertEqual(w.tasks.answer, "旧答案")
         self.assertIn("正在答题", w.write.call_args.args[0])
         w.complete(True)
         with patch.object(ask, "read", return_value={"labels": "D"}):
             w.advance()
-        self.assertIsNone(w.answer)
-        self.assertEqual(w.additions[key][0][1], "预算500元")
+        self.assertIsNone(w.tasks.answer)
+        self.assertEqual(w.tasks.additions[key][0][1], "预算500元")
         self.assertEqual(w.write.call_count, 1)
 
     def status_draft(self, busy=False):
@@ -94,7 +95,7 @@ class IntentRaceTests(WatchCase):
         screen = ["甲", "乙"] + ([QUESTION] if busy else []) + ["@hermes /status"]
         self.show(screen)
         if busy:
-            w.active = w.queue[0][-1]
+            w.tasks.begin()
         w.reporting = w.wrote = True
         w.draft = "本轮还剩四分钟"
         w.stopped = w.invalid = False
@@ -108,29 +109,29 @@ class IntentRaceTests(WatchCase):
         w.snapshot.assert_called_with("本轮还剩四分钟")
         w.edit.set_text_contents.assert_called_once_with("")
         w.desktop.click.assert_not_called()
-        self.assertFalse(w.chat.until or w.reporting or w.cancelling or w.wrote)
-        self.assertEqual([entry[1] for entry in w.queue], ["/stop"])
+        self.assertFalse(w.chat.until or w.reporting or w.tasks.cancelling or w.wrote)
+        self.assertEqual([entry[1] for entry in w.tasks.rows], ["/stop"])
 
     def test_stop_during_busy_status_preserves_model_cancellation(self):
         w = self.w
         w.snapshot.return_value = items(self.status_draft(busy=True) + ["/stop"])
-        key = w.active
+        key = w.tasks.active
         w.advance()
-        self.assertTrue(w.cancelling)
+        self.assertTrue(w.tasks.cancelling)
         w.held = {"id": key, "answer": "已作废"}
         w.advance()
         w.edit.set_text_contents.assert_called_once_with("")
         w.desktop.click.assert_not_called()
-        self.assertFalse(w.active or w.reporting or w.cancelling or self.events("writing"))
-        self.assertEqual([entry[1] for entry in w.queue], ["/stop"])
+        self.assertFalse(w.tasks.active or w.reporting or w.tasks.cancelling or self.events("writing"))
+        self.assertEqual([entry[1] for entry in w.tasks.rows], ["/stop"])
 
     def test_recalling_status_does_not_cancel_an_independent_question(self):
         w = self.w
         screen = self.status_draft(busy=True)
         w.snapshot.return_value = items(screen[:-1] + [NOTICE])
         w.advance()
-        self.assertEqual(w.active, w.queue[0][-1])
-        self.assertFalse(w.reporting or w.cancelling or self.events("cancel"))
+        self.assertEqual(w.tasks.active, w.tasks.rows[0][-1])
+        self.assertFalse(w.reporting or w.tasks.cancelling or self.events("cancel"))
         w.edit.set_text_contents.assert_called_once_with("")
         w.desktop.click.assert_not_called()
 
@@ -139,7 +140,7 @@ class IntentRaceTests(WatchCase):
         screen = self.status_draft(busy=True)
         w.snapshot.return_value = items(screen[:2] + [NOTICE, screen[-1]])
         w.unchanged(w.draft)
-        self.assertTrue(w.cancelling)
+        self.assertTrue(w.tasks.cancelling)
         self.assertFalse(w.cancel_report)
         w.edit.set_text_contents.assert_not_called()
 

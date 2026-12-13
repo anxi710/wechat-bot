@@ -1,5 +1,4 @@
 """One private WeChat process, one pinned title and one model request at a time."""
-from collections import deque
 import base64
 from hashlib import sha256
 from itertools import islice
@@ -13,16 +12,17 @@ from types import SimpleNamespace
 
 from PyQt6.QtCore import QCoreApplication, QEventLoop, QTimer
 
-from ..core.ask import (ChatWindow, HELP, HELP_TEXT, MAX_DETAILS, MAX_PENDING, RECALL, STATUS, STOP, WAKE,
-                        farewell, greeting, parse, read, reply, send, status_reply, supplement)
+from ..core.ask import (ChatWindow, HELP, HELP_TEXT, MAX_PENDING, RECALL, STATUS, STOP, WAKE,
+                        farewell, greeting, parse, read, reply, send, status_reply)
 from ..core.group_log import CONTEXT, HISTORY_LIMIT, group_tag, read_anchor, recordable
 from ..core.identity import BOT_NAME
-from ..core.intent import Candidates, can_follow
+from ..core.intent import Candidates
 from ..core.request import LIMIT, Refused, checked, now
 from . import wechat_backend as ui
 from .private_x11 import PrivateDesktop, click_once, fit_history, server_pid, target_point, x
 from .watch import FIXED, TIME_ROW, Watch, matched_end, overlap, row_keys, target
-from .photo import PHOTOS, QUESTION, Pages, album
+from .photo import PHOTOS, Pages, album
+from .replies import ReplyQueue
 
 
 def emit_event(kind, **fields):
@@ -154,13 +154,9 @@ class AskWatch(Watch):
     def __init__(self, desktop, client):
         super().__init__(bound_title(desktop, client), BOT_NAME, None, client,
                          False, False, None, sys.stderr, desktop)
-        self.queue = deque()
-        self.before_chat = set()
+        self.tasks = ReplyQueue(emit_event)
         self.candidates = Candidates()
-        self.additions = {}
         self.held = None
-        self.active = self.answer = None
-        self.revising = self.cancelling = False
         self.report = None
         self.reporting = self.cancel_report = False
         self.connected = True
@@ -304,17 +300,7 @@ class AskWatch(Watch):
                 self.cancel_report = True
             else:
                 self.report = None
-        for slot, (pos, original, _, key) in enumerate(self.queue):
-            if not original or (pos != position and not any(p == position for p, _, _ in self.additions.get(key, ()))):
-                continue
-            if key == self.active:
-                self.cancelling = True
-                emit_event("cancel", id=key)
-            else:
-                del self.queue[slot]
-                self.additions.pop(key, None)
-                emit_event("skip", id=key)
-            break
+        self.tasks.recall(position)
         # The notice occupies an existing position, so it must not advance sequence.
         emit_event("line", text=text, id=None)
 
@@ -338,7 +324,7 @@ class AskWatch(Watch):
                 if self.visible(self.snapshot(expected)) != current or not self.plain(self.items[index]):
                     return False
                 self.recalled(self.sequence - (n-1-index), text)
-                if self.wrote and not (self.reporting or self.cancelling):
+                if self.wrote and not (self.reporting or self.tasks.cancelling):
                     raise
             elif self.wrote and not self.clicked:
                 raise
@@ -375,11 +361,7 @@ class AskWatch(Watch):
             self.since_sync = self.sequence
             self.sequence += n
             # A command still visible after a redraw can retain its original context.
-            visible = [item.get_name() for item in self.items]
-            for slot, (_, original, received, key) in enumerate(self.queue):
-                if visible.count(original) == 1 and sum(q[1] == original for q in self.queue) == 1:
-                    position = self.since_sync + visible.index(original) + 1
-                    self.queue[slot] = (position, original, received, key)
+            self.tasks.rebase([item.get_name() for item in self.items], self.since_sync)
             emit_event("sync", baseline=self.readable(self.items[:n]))
         self.rebuilding = None
         self.rows = current
@@ -393,7 +375,7 @@ class AskWatch(Watch):
 
     def route(self):
         if not self.candidates.waiting:
-            batch = self.candidates.begin(self.queue, self.before_chat, now(), parse)
+            batch = self.candidates.begin(self.tasks.rows, self.tasks.before_chat, now(), parse)
             if batch:
                 emit_event("route", **batch)
             return bool(self.candidates)
@@ -401,7 +383,7 @@ class AskWatch(Watch):
         emit_event("labels")
         result = read(sys.stdin.buffer.raw)
         if "answer" in result:
-            if self.held is not None or not self.active or result["id"] != self.active:
+            if self.held is not None or not self.tasks.active or result["id"] != self.tasks.active:
                 raise Refused("判断接话期间的问题序号变化。")
             self.held = result
             result = read(sys.stdin.buffer.raw)
@@ -417,40 +399,22 @@ class AskWatch(Watch):
                 continue
             if label == "D" and parent:
                 self.attach(text, relation=(parent, pos, at))
-            elif label == "Q" and len(self.queue) < MAX_PENDING:
+            elif label == "Q" and not self.tasks.full:
                 emit_event("selected", id=key)
-                self.queue.append(row)
+                self.tasks.append(row)
                 parent = key
         return bool(self.candidates)
 
     def attach(self, text, relation=None):
-        if not self.queue or not self.chat.until:
+        if not self.chat.until:
             return False
-        target, seq, instant = relation or (max(self.queue, key=lambda row: row[0])[-1], self.sequence, now())
-        row = next((r for r in self.queue if r[-1] == target), None)
-        if not row or target in self.before_chat:
+        active = self.tasks.active
+        if not self.tasks.attach(text, self.sequence, now(), relation, self.clicked or self.wrote):
             return False
-        position, original, received, key = row
-        if (not original or not (question := parse(original, natural=True))
-                or not can_follow(seq - position, instant - received)
-                or (key == self.active and (self.clicked or self.wrote or self.cancelling))):
-            return False
-        photo = text in PHOTOS and (QUESTION.search(question) or question == "/ask")
-        if not photo and not relation and not supplement(text):
-            return False
-        details = self.additions.setdefault(key, [])
-        if len(details) >= MAX_DETAILS + 9 or (not photo and sum(t not in PHOTOS for _, t, _ in details) >= MAX_DETAILS):
-            return False
-        details.append((seq, text, instant))
-        details.sort()
+        if active and not self.tasks.active:
+            self.expires = None
         if parse(text):
             self.chat.accept(text, now())
-        if key == self.active and not self.revising:
-            if self.answer is not None:
-                self.active = self.expires = self.answer = None
-            else:
-                self.revising = True
-                emit_event("cancel", id=key)
         return True
 
     def ingest(self, text, plain, *, recovered=0):
@@ -469,21 +433,20 @@ class AskWatch(Watch):
         elif HELP.fullmatch(text) or STATUS.fullmatch(text):
             if not recovered and not self.report:
                 self.report = (self.sequence, text, now(), secrets.token_hex(16))
-        elif self.queue and (recovered or text in PHOTOS or "@" in text or parse(text)) and self.attach(text):
+        elif self.tasks.rows and (recovered or text in PHOTOS or "@" in text or parse(text)) and self.attach(text):
             pass
-        elif not self.chat.until and len(self.queue) >= MAX_PENDING and WAKE.fullmatch(text):
+        elif not self.chat.until and self.tasks.full and WAKE.fullmatch(text):
             emit_event("skip")
         elif self.chat.accept(text, now()):
             if STOP.fullmatch(text):
                 self.close_chat(text)
-            elif len(self.queue) >= MAX_PENDING:
+            elif self.tasks.full:
                 emit_event("skip")
             else:
                 key = secrets.token_hex(16)
-                self.queue.append((self.sequence, text, now(), key))
-                if WAKE.fullmatch(text):
-                    # A redraw or a recalled /chat can move the boundary. Keep the original IDs.
-                    self.before_chat = {row[-1] for row in self.queue}
+                wake = bool(WAKE.fullmatch(text))
+                self.tasks.append((self.sequence, text, now(), key), wake=wake)
+                if wake:
                     emit_event("chat", awake=True)
                     key = None
         elif not recovered and now() < self.chat.until and parse(text, natural=True):
@@ -501,17 +464,11 @@ class AskWatch(Watch):
         elif not self.clicked:
             self.cancel_report = True
         emit_event("chat", awake=False)
-        while len(self.queue) > int(bool(self.active)):
-            key = self.queue.pop()[-1]
-            self.additions.pop(key, None)
-            emit_event("skip", id=key)
-        if self.active and (self.reporting or not self.clicked):
-            self.cancelling = True
-            emit_event("cancel", id=self.active)
-        self.queue.append((self.sequence, command, now(), secrets.token_hex(16)))
+        self.tasks.stop(clicked=self.clicked and not self.reporting)
+        self.tasks.append((self.sequence, command, now(), secrets.token_hex(16)))
 
     def source(self):
-        position, original, received, _ = self.report if self.reporting else self.queue[0]
+        position, original, received, _ = self.report if self.reporting else self.tasks.rows[0]
         if original is None:
             return not self.chat.until and now()-received < 5 and position >= self.since_sync
         index = len(self.items) - 1 - (self.sequence - position)
@@ -522,7 +479,7 @@ class AskWatch(Watch):
 
     def unchanged(self, expected=""):
         stable = self.refresh(expected)
-        cancelled = self.cancel_report if self.reporting else self.cancelling
+        cancelled = self.cancel_report if self.reporting else self.tasks.cancelling
         if cancelled:
             # snapshot verified the exact, unsent draft in the same editor.
             if self.wrote and not self.clicked and expected == self.draft:
@@ -530,13 +487,13 @@ class AskWatch(Watch):
                     raise Refused("无法撤回未发送的草稿。")
             raise CancelWrite
         incoming = select.select([sys.stdin.buffer], [], [], 0)[0]
-        if incoming and self.reporting and self.active and self.held is None:
+        if incoming and self.reporting and self.tasks.active and self.held is None:
             # A completed model answer can cross a local status click. Keep its original ID.
             self.held = read(sys.stdin.buffer)
-            if self.held.get("id") != self.active:
+            if self.held.get("id") != self.tasks.active:
                 raise Refused("状态查询期间的问题序号变化。")
             incoming = False
-        if (not stable or not (self.active or self.reporting) or self.stopped or self.invalid or now() >= self.expires
+        if (not stable or not (self.tasks.active or self.reporting) or self.stopped or self.invalid or now() >= self.expires
                 or now() - self.last > 4 or not self.source()
                 or incoming):
             raise Refused("发送前原问题或连接已变化。")
@@ -549,13 +506,11 @@ class AskWatch(Watch):
             key = self.report[-1]
             self.report = None
             self.reporting = self.cancel_report = False
-            if not self.active:
+            if not self.tasks.active:
                 self.expires = None
         else:
-            key = self.queue.popleft()[-1]
-            self.additions.pop(key, None)
-            self.active = self.expires = self.answer = None
-            self.cancelling = self.revising = False
+            key = self.tasks.finish()
+            self.expires = None
         self.wrote = self.clicked = self.echo = False
         self.draft = None
         emit_event("sent" if sent else "skip", id=key)
@@ -567,7 +522,8 @@ class AskWatch(Watch):
             self.complete(False)
 
     def step(self):
-        fast = self.report or self.queue or self.candidates or now() < self.fast_until
+        tasks = self.tasks
+        fast = self.report or tasks.rows or self.candidates or now() < self.fast_until
         interval = 180 if fast else 450 if self.chat.until else 900
         next_poll = now() + interval / 1000
         self.timer.start(interval)
@@ -589,18 +545,15 @@ class AskWatch(Watch):
         if self.held is not None or select.select([sys.stdin.buffer], [], [], 0)[0]:
             data = self.held if self.held is not None else read(sys.stdin.buffer)
             self.held = None
-            if not self.active or set(data) != {"id", "answer"} or data["id"] != self.active:
-                raise Refused("模型答复与问题不符。")
-            if self.revising and not self.cancelling:
-                self.revising = False
-                self.active = self.expires = self.answer = None
+            tasks.receive(data)
+            if not tasks.active:
+                self.expires = None
                 return
-            if self.cancelling or data["answer"] is None:
+            if tasks.cancelling:
                 return self.complete(False)
-            self.answer = reply(data["answer"])
         if not stable:
             return
-        if self.report and not self.cancelling:
+        if self.report and not tasks.cancelling:
             self.reporting = True
             if not self.source():
                 return self.complete(False)
@@ -608,31 +561,31 @@ class AskWatch(Watch):
             emit_event("writing")
             if HELP.fullmatch(self.report[1]):
                 return self.write(HELP_TEXT)
-            busy = bool(self.active)
-            waiting = sum(bool(parse(row[1], natural=True)) for row in self.queue) - int(busy)
+            busy = bool(tasks.active)
+            waiting = sum(bool(parse(row[1], natural=True)) for row in tasks.rows) - int(busy)
             return self.write(reply(status_reply(self.chat.until, waiting, busy, self.connected)))
         if not self.report and self.chat.until and self.candidates:
             # Explicit commands keep their priority even in a burst of unrelated messages.
             pending = self.route()
-            if (pending and self.answer is not None and self.active not in self.before_chat
-                    and parse(self.queue[0][1], natural=True)
-                    and self.candidates.blocks(self.active, self.sequence - self.queue[0][0])):
+            if (pending and tasks.answer is not None and tasks.active not in tasks.before_chat
+                    and parse(tasks.rows[0][1], natural=True)
+                    and self.candidates.blocks(tasks.active, self.sequence - tasks.rows[0][0])):
                 return
-        if self.answer is not None:
-            if self.cancelling or not self.source():
+        if tasks.answer is not None:
+            if tasks.cancelling or not self.source():
                 return self.complete(False)
-            _, original, received, _ = self.queue[0]
-            key = self.active if parse(original, natural=True) else None
+            _, original, received, _ = tasks.rows[0]
+            key = tasks.active if parse(original, natural=True) else None
             if key and not parse(original):
                 # Only a confirmed conversational turn renews the window.
                 self.chat.accept("/ask", received)
             emit_event("writing", id=key)
             if key and read(sys.stdin.buffer) != {"write": key}:
                 raise Refused("问题未能安全移出补答队列。")
-            return self.write(self.answer)
-        if self.queue and not self.active:
-            position, original, received, key = self.queue[0]
-            extra = self.additions.get(key, [])
+            return self.write(tasks.answer)
+        if tasks.rows and not tasks.active:
+            position, original, received, key = tasks.rows[0]
+            extra = tasks.additions.get(key, [])
             question = parse(original, natural=True)
             due = (extra[-1][2] if extra else received) + (1.25 if question else .4)
             instant = now()
@@ -642,11 +595,11 @@ class AskWatch(Watch):
                 return
             if not self.source():
                 return self.complete(False)
-            self.active = key
+            tasks.begin()
             self.expires = now() + 100
             if original is None or STOP.fullmatch(original) or WAKE.fullmatch(original):
-                self.answer = reply(greeting(self.desktop.notes/"greetings.json") if original and WAKE.fullmatch(original)
-                                    else farewell(original is not None, self.desktop.notes))
+                tasks.ready(greeting(self.desktop.notes/"greetings.json") if original and WAKE.fullmatch(original)
+                            else farewell(original is not None, self.desktop.notes))
                 return self.timer.start(1)
             last_photo = next((n for n, text, _ in reversed(extra) if text in PHOTOS), None)
             index = len(self.items)-self.sequence + (last_photo if last_photo is not None else position-1)
@@ -656,11 +609,11 @@ class AskWatch(Watch):
                     photos = album(self, self.items[:index], "/ask" if last_photo else question)
                 except Refused:
                     photos = None
-                if not self.refresh() or self.cancelling or not self.source():
+                if not self.refresh() or tasks.cancelling or not self.source():
                     return self.complete(False)
             self.last = now()
             self.expires = self.last+100
-            emit_event("ask", id=self.active,
+            emit_event("ask", id=tasks.active,
                        details=[text for _, text, _ in extra if text not in PHOTOS],
                        photos=None if photos is None else [base64.b64encode(p).decode("ascii") for p in photos])
             self.last = now()

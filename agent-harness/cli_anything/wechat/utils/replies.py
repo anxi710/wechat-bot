@@ -1,0 +1,134 @@
+"""FIFO of desktop replies. The head owns the only active answer or cancellation."""
+from collections import deque
+from enum import Enum, auto
+
+from ..core.ask import MAX_DETAILS, MAX_PENDING, MAX_PHOTOS, PHOTOS, parse, reply, supplement
+from ..core.intent import can_follow
+from ..core.request import Refused
+from .photo import QUESTION
+
+
+class Phase(Enum):
+    IDLE = auto()
+    WAITING = auto()
+    READY = auto()
+    REVISING = auto()
+    CANCELLING = auto()
+
+
+class ReplyQueue:
+    def __init__(self, emit):
+        self.emit = emit
+        self.rows = deque()
+        self.additions = {}
+        self.before_chat = set()
+        self._reset()
+
+    def _reset(self):
+        self.phase = Phase.IDLE
+        self.answer = None
+
+    @property
+    def active(self):
+        return None if self.phase is Phase.IDLE else self.rows[0][-1]
+
+    @property
+    def cancelling(self):
+        return self.phase is Phase.CANCELLING
+
+    @property
+    def full(self):
+        return len(self.rows) >= MAX_PENDING
+
+    def append(self, row, *, wake=False):
+        self.rows.append(row)
+        if wake:
+            # Message positions can change after a redraw. The original IDs are stable.
+            self.before_chat = {key for *_, key in self.rows}
+
+    def rebase(self, visible, offset):
+        for slot, (_, text, received, key) in enumerate(self.rows):
+            if visible.count(text) == 1 and sum(row[1] == text for row in self.rows) == 1:
+                self.rows[slot] = (offset + visible.index(text) + 1, text, received, key)
+
+    def begin(self):
+        if not self.rows or self.phase is not Phase.IDLE:
+            raise Refused("无法启动队首任务。")
+        self.phase = Phase.WAITING
+        return self.active
+
+    def ready(self, text):
+        self.answer = reply(text)
+        self.phase = Phase.READY
+
+    def receive(self, data):
+        if not self.active or set(data) != {"id", "answer"} or data["id"] != self.active:
+            raise Refused("模型答复与问题不符。")
+        if self.phase is Phase.REVISING:
+            # Drain even a null answer before reusing this ID for a revised question.
+            self._reset()
+        elif self.cancelling or data["answer"] is None:
+            self.phase = Phase.CANCELLING
+        else:
+            self.ready(data["answer"])
+
+    def attach(self, text, position, instant, relation, writing):
+        if not self.rows:
+            return False
+        # A late intent decision can put an earlier question at the tail.
+        key, position, instant = relation or (max(self.rows, key=lambda row: row[0])[-1], position, instant)
+        row = next((row for row in self.rows if row[-1] == key), None)
+        if not row or key in self.before_chat:
+            return False
+        start, original, received, _ = row
+        if (not original or not (question := parse(original, natural=True))
+                or not can_follow(position - start, instant - received)
+                or (key == self.active and (writing or self.cancelling))):
+            return False
+        photo = text in PHOTOS and (QUESTION.search(question) or question == "/ask")
+        if not photo and not relation and not supplement(text):
+            return False
+        details = self.additions.setdefault(key, [])
+        if (len(details) >= MAX_DETAILS + MAX_PHOTOS
+                or (not photo and sum(t not in PHOTOS for _, t, _ in details) >= MAX_DETAILS)):
+            return False
+        details.append((position, text, instant))
+        details.sort()
+        if key == self.active:
+            if self.phase is Phase.READY:
+                self._reset()
+            elif self.phase is Phase.WAITING:
+                self.phase = Phase.REVISING
+                self.emit("cancel", id=key)
+        return True
+
+    def _cancel(self):
+        self.phase = Phase.CANCELLING
+        self.emit("cancel", id=self.active)
+
+    def _skip(self, key):
+        self.additions.pop(key, None)
+        self.emit("skip", id=key)
+
+    def recall(self, position):
+        for slot, (pos, original, _, key) in enumerate(self.rows):
+            if not original or (pos != position and not any(p == position for p, _, _ in self.additions.get(key, ()))):
+                continue
+            if key == self.active:
+                self._cancel()
+            else:
+                del self.rows[slot]
+                self._skip(key)
+            break
+
+    def stop(self, *, clicked):
+        while len(self.rows) > int(bool(self.active)):
+            self._skip(self.rows.pop()[-1])
+        if self.active and not clicked:
+            self._cancel()
+
+    def finish(self):
+        key = self.rows.popleft()[-1]
+        self.additions.pop(key, None)
+        self._reset()
+        return key
