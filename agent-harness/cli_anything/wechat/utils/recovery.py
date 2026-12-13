@@ -53,6 +53,7 @@ def check_history(watch, stream, emit):
         watch.chat.update(0)
     if batch:
         resume(watch, batch, end, singles=singles)
+        emit("resumed")
 
 
 def resume(watch, batch, end, *, singles=None):

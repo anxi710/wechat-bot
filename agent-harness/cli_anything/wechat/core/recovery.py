@@ -45,6 +45,7 @@ class Recovery:
         self.last, self.waiting = 0, {}
         self.singles = {}
         self._resume = []
+        self._interrupted = None
         if path and path.is_file() and not path.is_symlink() and not path.stat().st_mode & 0o077:
             try:
                 data = json.loads(path.read_bytes())
@@ -54,15 +55,19 @@ class Recovery:
                     # Older records were created exclusively during continuous chats.
                     self.last = data["last"] if data.get("awake", True) is True else 0
                     self.waiting = data["waiting"]
+                    self._interrupted = data.get("handoff")
             except (KeyError, TypeError, ValueError):
                 pass
 
-    def save(self):
+    def save(self, *, handoff=None):
         if not self.path:
             return
         if self.last or self.waiting:
-            atomic_write(self.path, packet(dict(group=self.group, last=self.last or local_time().timestamp(),
-                                                awake=bool(self.last), waiting=self.waiting)))
+            state = dict(group=self.group, last=self.last or local_time().timestamp(),
+                         awake=bool(self.last), waiting=self.waiting)
+            if handoff:
+                state["handoff"] = handoff
+            atomic_write(self.path, packet(state))
         else:
             self.path.unlink(missing_ok=True)
 
@@ -70,6 +75,9 @@ class Recovery:
         self.last = local_time().timestamp() if active else 0
         if not active:
             self.waiting.clear()
+            self.singles.clear()
+            self._resume = []
+            self._interrupted = None
         self.save()
 
     def add(self, key, row, offset=0):
@@ -82,7 +90,10 @@ class Recovery:
         self.waiting[key] = tag
         if self.last:
             self.last = local_time().timestamp()
-        self.save()
+        # Active replays replace the whole checkpoint together, after the guest finishes.
+        # Standby singles retain their original IDs until individually claimed.
+        if not offset or self.singles:
+            self.save()
 
     def retire(self, key):
         if self.waiting.pop(key, None):
@@ -90,21 +101,52 @@ class Recovery:
 
     def restore(self, proc, log, baseline, awake):
         detail, missing = reconnect(proc, log, baseline)
+        if missing is not None and self._interrupted is not None:
+            missing = self._restore_handoff(log, baseline, missing)
+            if missing is None:
+                detail = "补答交接未能核对，未重放旧指令"
+        self._interrupted = None
         plan = self.plan(log, missing, baseline, awake)
         send(proc.stdin, **plan)
         return detail + " · ", plan["awake"]
+
+    def _restore_handoff(self, log, baseline, missing):
+        saved = self._interrupted
+        length = saved.get("length") if isinstance(saved, dict) else None
+        if not self.last or type(length) is not int or not 0 < length <= len(baseline)-len(missing):
+            return None
+        total = length + len(missing)
+        rows = log.tail(total)
+        if (digest(rows[:length]) != saved.get("digest")
+                or [row["text"] for row in rows] != baseline[-total:]):
+            return None
+        return baseline[-total:]
+
+    def resumed(self):
+        if not self._resume:
+            raise Refused("没有待交接的补答。")
+        if not self.singles:
+            self.save()
+        self._resume = []
+        self.singles.clear()
 
     def plan(self, log, missing, baseline, awake):
         self.singles.clear()
         if missing is None or any(STOP.fullmatch(t) for t in missing):
             self.chat(False)
             awake = False
-            self._resume = []
         else:
             self._resume = self._pending(log, missing, baseline, awake)
             if self._resume and self.last:
                 awake = True
-            if awake and not self.last:
+            if awake and self._resume:
+                rows = log.tail(len(self._resume))
+                if [row["text"] for row in rows] != self._resume:
+                    raise Refused("补答记录已改变。")
+                # The log already includes this gap. Save its exact extent before sending it.
+                self.last = self.last or local_time().timestamp()
+                self.save(handoff={"length": len(rows), "digest": digest(rows)})
+            elif awake and not self.last:
                 self.chat(True)
         plan = dict(resume=self._resume, awake=awake, connected=missing is not None)
         if self.singles:
@@ -114,6 +156,8 @@ class Recovery:
     def _pending(self, log, missing, baseline, awake):
         length = len(missing)
         previous = {tag: key for key, tag in self.waiting.items()}
+        if len(previous) != len(self.waiting):
+            previous.clear()
         self.waiting.clear()
         standby = not (awake or self.last)
         if standby and not previous:
@@ -122,14 +166,22 @@ class Recovery:
             return []
         # Stop at every settled question, including repeated commands with identical text.
         if previous:
-            rows = log.tail(len(baseline))
+            rows = log.tail(HISTORY_LIMIT)
             for offset in range(length+1, min(len(baseline), len(rows))+1):
                 row = rows[-offset]
                 text = row["text"]
-                if baseline[-offset] != text or STOP.fullmatch(text) or WAKE.fullmatch(text):
+                if baseline[-offset] != text or STOP.fullmatch(text):
+                    break
+                # Offline rows never open a standby chat or own an accepted single.
+                if standby and row.get("source") == "recovered":
+                    continue
+                if WAKE.fullmatch(text):
                     break
                 if parse(text, standby=standby):
                     if (tag := digest(row)) in previous:
+                        # Legacy rows without a unique ID can share a fingerprint.
+                        if rows.count(row) != 1:
+                            break
                         length = offset
                         if standby:
                             # Keep each old ID until the guest confirms its replacement.

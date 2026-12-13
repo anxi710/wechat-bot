@@ -210,6 +210,8 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                 jobs.pending[key] = Question(question, prior(text, snapshot, end), notes, session, inferred=True)
             elif kind == "cancel":
                 jobs.cancel(key)
+            elif kind == "resumed":
+                recovery.resumed()
             elif kind == "tick":
                 if heartbeat:
                     heartbeat()

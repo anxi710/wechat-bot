@@ -113,6 +113,7 @@ class BurstTests(unittest.TestCase):
             else:
                 check_history(w, stream, emit_event)
         self.assertEqual([e["offset"] for e in self.events("resume")], [1])
+        self.assertEqual(len(self.events("resumed")), 1)
         self.assertFalse(w.chat.until)
 
     def test_fifty_messages_keep_every_line_and_skip_quoted_commands(self):

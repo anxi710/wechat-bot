@@ -100,6 +100,10 @@ class GroupLog:
             return
         entries = [dict(observed_at=datetime.now().astimezone().isoformat(timespec="seconds"),
                         source=source, text=checked(text)) for text in rows]
+        if source == "recovered":
+            # Two identical questions can arrive in the same second, before either has a request ID.
+            for entry in entries:
+                entry["row_id"] = os.urandom(16).hex()
         if request_id:
             entries[0]["request_id"] = request_id
         with self.lock, self.open() as file:
