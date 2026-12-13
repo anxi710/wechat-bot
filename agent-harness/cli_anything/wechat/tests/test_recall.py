@@ -33,6 +33,26 @@ class WatchCase(unittest.TestCase):
 
 
 class RecallTests(WatchCase):
+    def test_append_reads_old_rows_only_for_their_keys(self):
+        screen = items(["甲", "乙", QUESTION])
+        self.w.snapshot.return_value = screen
+        self.assertTrue(self.w.refresh())
+        for row in screen[:2]:
+            row.get_name.assert_called_once_with()
+        self.assertEqual([event["text"] for event in self.events("line")], [QUESTION])
+
+    def test_echo_after_redraw_syncs_only_the_prefix(self):
+        w = self.w
+        w.clicked = w.wrote = True
+        w.draft = "合成回复"
+        w.edit.get_character_count.return_value = 0
+        self.show(["丙", w.draft, QUESTION])
+        events = [c.kwargs for c in self.pipe.call_args_list]
+        self.assertEqual([e["event"] for e in events], ["sync", "line", "line"])
+        self.assertEqual(events[0]["baseline"], ["丙"])
+        self.assertEqual([e["text"] for e in events[1:]], [w.draft, QUESTION])
+        self.assertTrue(w.echo)
+
     def test_recall_and_resend_in_one_poll_after_top_trim(self):
         w = self.w
         previous = ["/ask 旧问题", "@hermes /chat"] + [f"旧消息{i}" for i in range(13)]

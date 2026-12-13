@@ -3,8 +3,9 @@ from ..core.group_log import HISTORY_LIMIT
 from ..core.jobs import MAX_PENDING
 from ..core.protocol import STOP, parse, read
 from ..core.request import Refused, now
+from .continuity import matched_end, overlap
 from .photo import Pages
-from .watch import matched_end, overlap, row_keys
+from .watch import row_keys
 
 
 def gap_boundary(old, extra, current):

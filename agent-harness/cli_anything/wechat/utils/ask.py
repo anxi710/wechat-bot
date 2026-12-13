@@ -16,15 +16,16 @@ from ..core.chat import Action, ChatWindow
 from ..core.group_log import CONTEXT, HISTORY_LIMIT, group_tag, read_anchor, recordable
 from ..core.identity import BOT_NAME
 from ..core.intent import Candidates
-from ..core.protocol import HELP, RECALL, STATUS, STOP, WAKE, parse, read, send
+from ..core.protocol import HELP, PHOTOS, RECALL, STATUS, STOP, WAKE, parse, read, send
 from ..core.request import LIMIT, Refused, checked, now
 from ..core.voice import farewell, greeting
 from . import wechat_backend as ui
+from .continuity import echo_index, overlap, repeated_prefix, replacement_end
+from .photo import album
 from .private_x11 import PrivateDesktop, click_once, fit_history, server_pid, target_point, x
-from .watch import FIXED, TIME_ROW, Watch, overlap, row_keys, target
-from .photo import PHOTOS, album
 from .recovery import backfill, check_history
 from .replies import LocalReport, ReplyQueue
+from .watch import FIXED, TIME_ROW, Watch, row_keys, target
 
 
 def emit_event(kind, **fields):
@@ -191,21 +192,13 @@ class AskWatch(Watch):
         return tuple(key for key in keys if not key[1])
 
     def recall_boundary(self, current):
-        """A notice must replace exactly one row after a unique, unchanged prefix."""
         for i in range(2, min(len(current), len(self.rows))):
             text = self.items[i].get_name() or ""
             if not RECALL.fullmatch(text) or not recordable(text) or parse(text) or not self.plain(self.items[i]):
                 continue
-            prefix = current[:i]
-            if len({key for key, timed in prefix if key and not timed}) < 2:
-                continue
-            starts = [j for j in range(len(self.rows)-i) if self.rows[j:j+i] == prefix]
-            if len(starts) != 1 or any(current[j:j+i] == prefix for j in range(1, len(current)-i+1)):
-                continue
-            old = self.rows[starts[0]:]
-            # An inserted lookalike must not make the displaced command appear new.
-            if old[i][0] and old[i] not in current[i:] and old[i+1:] == current[i+1:len(old)]:
-                return len(old), i, text
+            end = replacement_end(self.rows, current, i)
+            if end is not None:
+                return end, i, text
 
     def recalled(self, position, text):
         self.forget_candidates()
@@ -214,68 +207,67 @@ class AskWatch(Watch):
         # The notice occupies an existing position, so it must not advance sequence.
         emit_event("line", text=text, id=None)
 
+    def _rebase(self, end):
+        self.forget_candidates()
+        self.since_sync = self.sequence
+        self.sequence += end
+        # A command still visible after a redraw can retain its original context.
+        self.tasks.rebase([item.get_name() for item in self.items], self.since_sync)
+        emit_event("sync", baseline=self.readable(self.items[:end]))
+
+    def _redraw(self, current):
+        """Wait for a stable view, then recover the gap or treat the whole screen as history."""
+        if not current or self.rebuilding is None or self.rebuilding[0] != current:
+            self.rebuilding = (current, now())
+            return None
+        if now() - self.rebuilding[1] < .6:
+            return None
+        if not self.desktop.simulate and len(set(self.rows)) >= 2:
+            recovered = backfill(self, current)
+            if self.visible(self.snapshot()) != current:
+                self.rebuilding = None
+                return None
+            if recovered is not None:
+                older, end = recovered
+                for _, text, plain in older:
+                    self.ingest(text, plain)
+                return end
+        self._rebase(len(current))
+        return len(current)
+
     def refresh(self, expected=""):
         current = self.visible(self.snapshot(expected))
         self.inserts.clear()
         self.dirty = False
-        rebase = False
         try:
             # Qt can prune the top one layout pass after an insertion.
-            n = overlap(self.rows, current, allow_trim=True)
-            # A repeated tail before a notice could also be the start of the old screen.
-            if (n < min(len(self.rows), len(current))
-                    and any(self.rows[j:j+2] == current[:2] for j in range(len(self.rows)-n))
+            end = overlap(self.rows, current, allow_trim=True)
+            if (repeated_prefix(self.rows, current, end)
                     and any(RECALL.fullmatch(row.get_name() or "") for row in self.items[2:len(self.rows)])):
                 raise Refused("撤回提示前的重叠不唯一。")
         except Refused:
-            replacement = None if self.clicked else self.recall_boundary(current)
-            if replacement:
-                n, index, text = replacement
+            if self.clicked:
+                # A photo can leave only one previous row visible after our click.
+                end = echo_index(self.rows, current, (row.get_name() for row in self.items), self.draft)
+                if end is None or self.edit.get_character_count() != 0 or not self.plain(self.items[end]):
+                    return False
+                self._rebase(end)
+            elif replacement := self.recall_boundary(current):
+                end, index, text = replacement
                 if self.visible(self.snapshot(expected)) != current or not self.plain(self.items[index]):
                     return False
-                self.recalled(self.sequence - (n-1-index), text)
+                self.recalled(self.sequence - (end-1-index), text)
                 if self.wrote and not (self.report.active or self.tasks.cancelling):
                     raise
-            elif self.wrote and not self.clicked:
+            elif self.wrote:
                 raise
-            elif self.clicked:
-                # A photo can leave only one previous row visible after our click.
-                hits = [i for i, row in enumerate(self.items) if row.get_name() == self.draft]
-                if (len(hits) != 1 or current[hits[0]] in self.rows
-                        or self.edit.get_character_count() != 0 or not self.plain(self.items[hits[0]])):
-                    return False
-                n = hits[0]
-                rebase = True
             else:
-                # The same bound list may redraw every row. Never treat this batch as new.
-                if not current or self.rebuilding is None or self.rebuilding[0] != current:
-                    self.rebuilding = (current, now())
+                end = self._redraw(current)
+                if end is None:
                     return False
-                if now() - self.rebuilding[1] < .6:
-                    return False
-                recovered = None
-                if not self.desktop.simulate and len(set(self.rows)) >= 2:
-                    recovered = backfill(self, current)
-                    if self.visible(self.snapshot()) != current:
-                        self.rebuilding = None
-                        return False
-                if recovered is None:
-                    n = len(current)
-                    rebase = True
-                else:
-                    older, n = recovered
-                    for _, text, plain in older:
-                        self.ingest(text, plain)
-        if rebase:
-            self.forget_candidates()
-            self.since_sync = self.sequence
-            self.sequence += n
-            # A command still visible after a redraw can retain its original context.
-            self.tasks.rebase([item.get_name() for item in self.items], self.since_sync)
-            emit_event("sync", baseline=self.readable(self.items[:n]))
         self.rebuilding = None
         self.rows = current
-        for row in self.items[n:]:
+        for row in self.items[end:]:
             self.ingest(row.get_name() or "", self.plain(row))
         return True
 

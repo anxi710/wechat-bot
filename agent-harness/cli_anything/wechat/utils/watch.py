@@ -18,6 +18,7 @@ from ..core.harness import HARNESS
 from ..core.identity import BOT_NAME, DISPLAY
 from ..core.request import Refused, Request, checked, mark_time, now, reserve
 from . import wechat_backend as ui
+from .continuity import overlap
 
 
 FIXED = f"{DISPLAY} 测试成功，已收到指令。"
@@ -137,36 +138,6 @@ EVENTS = ("object:row-inserted", "object:row-deleted", "object:children-changed"
           "object:property-change:accessible-name", "window:deactivate", "window:destroy",
           "object:state-changed:active")
 TIME_ROW = re.compile(r"(?:(?:今天|昨天|星期[一二三四五六日])\s*)?(?:上午|下午)?\s*(?:[01]?[0-9]|2[0-3]):[0-5][0-9]")
-
-
-def matched_end(old, rows, stop):
-    """Only test ends at the last old row, after two distinct message anchors."""
-    anchors = ((i, key) for i, (key, timed) in enumerate(reversed(old)) if key and not timed)
-    _, last = next(anchors, (0, None))
-    i = next((i for i, key in anchors if key != last), stop)
-    match = None
-    while i < stop:
-        try:
-            i = rows.index(old[-1], i, stop) + 1
-        except ValueError:
-            break
-        if rows[max(0, i-len(old)):i] == old[-i:]:
-            if match is not None:
-                return None
-            match = i
-    return match
-
-
-def overlap(old, new, *, allow_trim=False):
-    """Require an unchanged prefix or a unique suffix with two distinct message anchors."""
-    if new[:len(old)] == old:
-        return len(old)
-    end = matched_end(old, new, min(len(old), len(new)))
-    if end is None:
-        raise Refused("历史消息顺序改变或连续重叠不足，已停止。")
-    if end == len(new) and not allow_trim:
-        raise Refused("消息列表收缩且没有新行，已停止。")
-    return end
 
 
 def row_keys(items, key):

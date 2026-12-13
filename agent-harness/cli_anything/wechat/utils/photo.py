@@ -6,8 +6,9 @@ import time
 from ..core.protocol import ALBUM_LIMIT, MAX_PHOTOS, PHOTO_LIMIT, PHOTOS
 from ..core.request import Refused, now
 from . import wechat_backend as ui
+from .continuity import overlap
 from .private_x11 import click_once, server_pid, target_point, window_info, x, xdisplay
-from .watch import overlap, row_keys
+from .watch import row_keys
 
 QUESTION = re.compile(r"图|照片|相片|画面|拍的|这是什么|看一下|描述一下|识别一下|[几这多两一二三四五六七八九1-9]张|photo|image|picture|what is this", re.I)
 MULTIPLE = re.compile(r"多张|几张|[两二三四五六七八九2-9]张|每张|各张|分别|对比|比较|这些|组图|合照|photos|images|pictures|compare", re.I)
