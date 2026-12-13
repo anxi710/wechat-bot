@@ -24,6 +24,8 @@ env -i PATH=/usr/bin LANG=C.UTF-8 HOME=/nonexistent PYTHONPATH="$PWD/agent-harne
 
 ## 提交改动
 
+请把微信账号卷、群记录和调试副本放在仓库外。`.gitignore` 只帮助排除未跟踪的文件，无法清除已有提交或拦住 `git add -f`。推送前运行 `git ls-files -ci --exclude-per-directory=.gitignore`。如果有输出，先停止推送并核对相关文件和历史。
+
 1. 用合成数据复现问题，给行为变化补上离线测试。涉及发送时，验证切换群聊会停止操作，发送结果不明时不会重试。
 2. 只暂存相关源码和文档。用 `git status --short`、`git diff --cached --check` 和 `git diff --cached` 检查待提交内容。不要提交生成的压缩包、群绑定文件、聊天记录、图片、登录缓存或密钥。
 3. 在拉取请求中写明复现步骤、改动和实际运行的测试。若改动影响消息发送、对外传输或本地保存，说明具体变化。公开问题和测试输出中也只用合成示例。
