@@ -12,6 +12,9 @@ dist/
 .env
 .env.*
 .codex/
+.claude/
+.claude.json
+.claude.json.*
 .ssh/
 auth.json
 *.key
@@ -36,6 +39,9 @@ wx-draft-*/
 # 单独复制的绑定、补答和消息记录
 bot-name
 .bot-name.*
+harness
+.harness.*
+ask.harness
 ask.anchor
 ask.sidebar
 ask.pending

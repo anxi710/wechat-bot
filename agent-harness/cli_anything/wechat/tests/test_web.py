@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from cli_anything.wechat.core.ask import generate, web_reply
-from cli_anything.wechat.core.draft import answer
+from cli_anything.wechat.core import codex, harness
 from cli_anything.wechat.core.web import public_query, publication_window, sourced_reply
 
 
@@ -108,5 +108,5 @@ class WebTests(unittest.TestCase):
                            action=dict(type="search"), results=[dict(url=URL)])),
                       dict(type="item.completed", item=dict(type="agent_message", phase="final_answer",
                            text=f"2024-06-01 {url} 内容。")), dict(type="turn.completed")]
-            draft = answer("\n".join(map(json.dumps, events)).encode(), web=True)
+            draft = harness.answer(codex, "\n".join(map(json.dumps, events)).encode(), web=True)
             self.assertEqual(draft == "NO_SOURCE", url != URL)

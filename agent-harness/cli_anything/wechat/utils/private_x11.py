@@ -73,7 +73,7 @@ def server_pid(simulate):
 
 
 def x(*args):
-    return subprocess.run(["/usr/bin/xdotool", *map(str, args)], timeout=2, check=True,
+    return subprocess.run(["/usr/bin/xdotool", *map(str, args)], timeout=2, check=True, env=ui.helper_env(),
                           capture_output=True, text=True).stdout.strip()
 
 
@@ -115,7 +115,8 @@ def fit_history(watch):
         return
 
     def screen(*args):
-        return subprocess.run(["/usr/bin/xrandr", *args], timeout=3, check=True, text=True, capture_output=True).stdout
+        return subprocess.run(["/usr/bin/xrandr", *args], timeout=3, check=True, text=True,
+                              capture_output=True, env=ui.helper_env()).stdout
 
     modes = screen("--query")
     if not re.search(r"^VNC-0 connected 1600x(?:1050|4800)\+0\+0 ", modes, re.M):

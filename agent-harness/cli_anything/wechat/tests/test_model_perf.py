@@ -6,23 +6,23 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cli_anything.wechat.core import draft
+from cli_anything.wechat.core import codex
 from cli_anything.wechat.core.web import PERIOD, PRIVATE, public_query
 
 
 class ModelSetup(unittest.TestCase):
     def test_cached_catalog_follows_binary_and_keeps_request_files_private(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(draft.subprocess, "run") as run:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(codex.subprocess, "run") as run:
             root = Path(tmp)
             binary = root / "codex"
             binary.touch()
-            model = dict(slug=draft.MODEL, tool_mode="code", shell_type="shell", apply_patch_tool_type="patch",
+            model = dict(slug=codex.MODEL, tool_mode="code", shell_type="shell", apply_patch_tool_type="patch",
                          experimental_supported_tools=["shell"], node_repl_disabled=False, supports_search_tool=True)
             run.return_value.stdout = json.dumps({"models": [model]})
             for name in ("ask", "web"):
                 folder = root / name
                 folder.mkdir()
-                args = draft.command(str(binary), folder, {}, name)
+                args, _ = codex.prepare(str(binary), folder, {}, "test", {}, (), web=name == "web")
                 file = folder / "catalog.json"
                 self.assertIn(f"model_catalog_json={file}", args)
                 self.assertIn("web_search=live" if name == "web" else "web_search=disabled", args)
@@ -31,9 +31,9 @@ class ModelSetup(unittest.TestCase):
             run.assert_called_once()
             (root / "upgrade").touch()
             (root / "upgrade").replace(binary)
-            run.return_value.stdout = json.dumps({"models": [{"slug": draft.MODEL}]})
-            with self.assertRaises(draft.Refused):
-                draft.command(str(binary), root, {}, "ask")
+            run.return_value.stdout = json.dumps({"models": [{"slug": codex.MODEL}]})
+            with self.assertRaises(codex.Refused):
+                codex.prepare(str(binary), root, {}, "test", {}, (), web=False)
             self.assertEqual(run.call_count, 2)
 
     def test_long_email_redaction(self):

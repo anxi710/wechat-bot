@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import QApplication, QCheckBox, QPlainTextEdit, QPushButton
 from cli_anything.wechat.utils import dialog, wechat_backend as backend
 
 assert os.environ.get("WX_ISOLATED_FIXTURE") == "1"
+assert os.environ.get("WX_HARNESS", "codex") == "codex"
 assert os.environ["WAYLAND_DISPLAY"] == "wx-fixture"
 assert os.environ["XDG_RUNTIME_DIR"] == os.environ["HOME"]
 assert Path(os.environ["HOME"], "wx-fixture").is_socket()
@@ -78,6 +79,7 @@ manual = False
 binary = Path.home() / ".local/bin/codex"
 binary.parent.mkdir(parents=True, exist_ok=True)
 binary.symlink_to(Path(__file__).resolve().with_name("fixture_codex.py"))
+assert os.access(binary, os.X_OK)
 (Path.home() / "wx-hermes.recent").unlink()
 backend.copy(source)
 assert dialog.run() == "未复制"

@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
+  <a href="#选择模型后端">选择模型后端</a> ·
   <a href="#群聊命令">群聊命令</a> ·
   <a href="#工作原理">工作原理</a> ·
   <a href="#技术栈">技术栈</a> ·
@@ -21,15 +22,17 @@
 > [!WARNING]
 > 这是一个 AI 辅助开发的非官方项目。请先审查代码和权限，在隔离环境中测试。模型可能误读群聊或给出错误信息，请自行甄别并核实重要结论。
 >
-> 自动操作微信可能导致账号受限。请使用获授权的备用号，征得群成员同意后再启用。待机时仍记录群聊，相关文字和照片可能发送给 OpenAI。
+> 自动操作微信可能导致账号受限。请使用获授权的备用号，征得群成员同意后再启用。待机时仍记录群聊，相关文字和照片可能发送给所选服务（OpenAI 或 Anthropic）。
 >
-> 微信在容器内运行，Codex 在宿主机上运行。程序请求只读沙箱并禁用本地工具。若限制失效，恶意消息可能诱导模型读取或泄露本地文件。建议使用没有私人资料的独立系统用户。
+> 微信在容器内运行，模型客户端在宿主机上运行。程序禁用本地工具。若限制失效，恶意消息可能诱导模型读取或泄露本地文件。建议使用没有私人资料的独立系统用户。
 
 实机验证限于 Fedora Linux 45 KDE（x86_64、Wayland）和官方 Linux 微信 4.1.13.29。其他组合请先按[兼容性与 Agent Harness 适配指南](COMPATIBILITY.md)自行适配并验证。离线测试通过不能证明其他版本支持自动回复。
 
 ## 快速开始
 
-[下载最新源码包](https://github.com/anxi710/wechat-bot/releases/latest)，解压后进入项目根目录。以下命令使用系统 Python 3 和 Click，打包测试还需要 PyQt6。无需登录微信或 Codex。
+从 `main` 分支获取源码，或[下载正式版](https://github.com/anxi710/wechat-bot/releases/latest)。`v0.1.0` 只内置 Codex。要使用 Claude Code，请选 `main`。
+
+进入项目根目录，使用系统 Python 3 和 Click 运行以下命令。打包测试还需要 PyQt6。无需登录微信或模型服务。
 
 ```sh
 ./wechat-bot --help
@@ -46,7 +49,22 @@
 | 后台自动回复 | 按[后台安装指南](desktop/README.md)准备私有桌面、登录并绑定一个群。新安装默认暂停，确认后运行 `wx-desk ask`。 |
 | 交给自己的 MCP 客户端 | 使用 `./wechat-bot stdin --manual`，按[单次交稿说明](skills/cli-anything-wechat/SKILL.md)领取原文并交回草稿。 |
 
-内置起草和后台问答使用宿主机上已登录的 Codex CLI，默认模型为 `gpt-6.3-astra`，消耗你的账号额度。启用前请核对[模型与工具限制](COMPATIBILITY.md#模型与工具限制)。
+## 选择模型后端
+
+| 后端 | 宿主机凭据与用量 | 前台起草 |
+| --- | --- | --- |
+| Codex CLI（默认，`gpt-6.3-astra`） | 使用已有 ChatGPT 登录和账号额度 | `./wechat-bot stdin` |
+| Claude Code（`sonnet`） | 使用 [Anthropic API 密钥](SECURITY.md#claude-code-凭据)，按量计费 | `WX_HARNESS=claude ./wechat-bot stdin` |
+
+前台选择只对本次命令生效。用 `WX_HARNESS=claude ./wechat-bot --json status` 查看选择，不会调用模型。Claude Code 2.1.346 通过了[本地模拟接口测试](COMPATIBILITY.md#模型与工具限制)，尚未验证真实云端调用。
+
+已安装当前版本的常驻服务时，请先按[后台切换指南](desktop/README.md#切换常驻服务)配置凭据。切换会保留群记录，旧消息和摘要可能发给新服务。请先确认群成员同意。
+
+```sh
+wx-desk pause && wx-desk harness claude && wx-desk ask
+```
+
+切回时将 `claude` 换成 `codex`。调用失败时程序不会自动切换服务。
 
 ## 群聊命令
 
@@ -65,12 +83,12 @@
 
 ## 工作原理
 
-容器里的 `wx-ask guest` 读取绑定群的可见消息。宿主机上的 `wx-ask host` 管理记录，直接调用 Codex CLI 处理问题。两端通过本机管道逐行交换 JSON 消息，无需配置 Webhook 或保持外部助手会话在线。
+容器里的 `wx-ask guest` 读取绑定群的可见消息。宿主机上的 `wx-ask host` 管理记录，调用[选定的模型后端](agent-harness/cli_anything/wechat/core/harness.py)处理问题。两端通过本机管道逐行交换 JSON 消息，无需配置 Webhook 或保持外部助手会话在线。
 
 ```mermaid
 flowchart TD
     route(["绑定群的新消息"]) -->|普通聊天| quiet["不回复"]
-    route -->|提问或追问| ask["Codex 生成回答"]
+    route -->|提问或追问| ask["Codex 或 Claude Code 生成回答"]
     route -->|帮助或状态| local["本地生成回复"]
     ask -->|需要查证| web["检索公开网页"]
     ask -->|直接回答| guard{"发送前复核"}
@@ -93,13 +111,13 @@ flowchart TD
 
 ### 从判断到发送
 
-- 连聊期间，助手结合上下文判断普通发言是新问题、对上一问的补充，还是群友闲聊。即使最终没有回复，相关文字也可能已提交给 OpenAI。
-- 问答可带上最近 6 小时的群文字、更早的摘要、引用和关联照片。需要查证时，程序单独提取公开关键词，由 Codex 搜索网页。近期查询还可能把关键词、日期和站点限制交给 Exa。检索步骤不接收整段群历史或照片。
+- 连聊期间，助手结合上下文判断普通发言是新问题、对上一问的补充，还是群友闲聊。即使最终没有回复，相关文字也可能已提交给所选服务。
+- 问答可带上最近 6 小时的群文字、更早的摘要、引用和关联照片。需要查证时，程序提取公开关键词，单独调用所选后端的网页搜索工具。近期查询还可能把关键词、日期和站点限制交给 Exa。检索步骤不接收整段群历史或照片。
 - 发送前，程序再次核对群标题、原消息和空输入框。为避免断线后重复回复，助手在写入前将问题移出补答队列，最多点击一次发送按钮。结果不明时不重发。本地回显无法证明对方已收到消息。
 
 ### 待机时会记录什么
 
-`/stop` 只结束连聊。待机时仍记录群文字，每 6 小时将新增文字交给 OpenAI 生成摘要，跨天补齐。原文满 3 天且摘要核对成功后才清理，每日摘要长期保留。照片在记录里只留占位符，文字回答会保留。微信客户端缓存另计。
+`/stop` 只结束连聊。待机时仍记录群文字，每 6 小时将新增文字交给所选服务生成摘要，跨天补齐。原文满 3 天且摘要核对成功后才清理，每日摘要长期保留。照片在记录里只留占位符，文字回答会保留。微信客户端缓存另计。
 
 要停止记录和自动回复，请在宿主机运行 `wx-desk pause`。详见[数据去向、权限与停用方法](SECURITY.md)。
 
@@ -112,7 +130,8 @@ flowchart TD
 | [私有桌面](desktop/session/start.sh) | Xvnc、Openbox、Qt xcb | 在独立 X11 桌面运行官方 Linux 微信。 |
 | [监听](agent-harness/cli_anything/wechat/utils/ask.py)与[发送](agent-harness/cli_anything/wechat/utils/private_x11.py) | D-Bus、AT-SPI、XTest | 通过无障碍接口读写文字，用 XTest 点击发送按钮。 |
 | [本地记忆](agent-harness/cli_anything/wechat/core/memory.py) | JSONL、JSON | 按群保存文字，校验每日摘要，清理过期原文。 |
-| [问答](agent-harness/cli_anything/wechat/core/ask.py)与[检索](agent-harness/cli_anything/wechat/core/web.py) | Codex CLI、Exa | 判断意图、处理图文问题，按需查证公开资料。 |
+| [模型调用](agent-harness/cli_anything/wechat/core/harness.py) | [Codex CLI](agent-harness/cli_anything/wechat/core/codex.py)、[Claude Code](agent-harness/cli_anything/wechat/core/claude.py) | 共用提示词和超时控制，分别处理权限、图片和返回结果。 |
+| [问答](agent-harness/cli_anything/wechat/core/ask.py)与[检索](agent-harness/cli_anything/wechat/core/web.py) | 后端内置搜索、Exa | 判断意图、处理图文问题，按需查证公开资料。 |
 
 [实现与边界](agent-harness/WECHAT.md) · [测试指南](agent-harness/cli_anything/wechat/tests/TEST.md) · [性能复测](PERF.md) · [参与开发](CONTRIBUTING.md)
 
@@ -122,4 +141,4 @@ flowchart TD
 
 项目自有代码按 [MIT](LICENSE) 授权。© 2026 WeChat Bot Contributors。
 
-本仓库不分发微信客户端、Podman 镜像、Codex、Qt 或 PyQt。第三方软件适用各自的条款，参阅 [PyQt 许可说明](https://www.riverbankcomputing.com/commercial/license-faq)。`desktop/prepare.sh` 使用本机官方客户端构建镜像，请勿上传镜像或客户端压缩包。
+本仓库不分发微信客户端、Podman 镜像、Codex、Claude Code、Qt 或 PyQt。第三方软件适用各自的条款，参阅 [PyQt 许可说明](https://www.riverbankcomputing.com/commercial/license-faq)。`desktop/prepare.sh` 使用本机官方客户端构建镜像，请勿上传镜像或客户端压缩包。

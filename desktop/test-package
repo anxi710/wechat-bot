@@ -11,7 +11,7 @@ repo = Path(__file__).resolve().parents[1]
 package = Path("agent-harness/cli_anything/wechat")
 modules = """
 __init__ __main__ wechat_cli
-core/__init__ core/ask core/draft core/group_log core/identity core/mcp core/memory
+core/__init__ core/ask core/claude core/codex core/draft core/group_log core/harness core/identity core/mcp core/memory
 core/request core/voice core/web
 utils/__init__ utils/ask utils/dialog utils/photo utils/private_x11 utils/watch utils/wechat_backend
 """
@@ -52,6 +52,9 @@ with tempfile.TemporaryDirectory() as tmp:
         assert all(member.isfile() for member in tar)
         tar.extractall(home, filter="data")
     assert "watch" in run(app / "wx-hermes", "--help").stdout
+    for harness in ("codex", "claude"):
+        status = run("/usr/bin/env", f"WX_HARNESS={harness}", app / "wx-hermes", "--json", "status")
+        assert f'"harness": "{harness}"' in status.stdout
     assert "wx-desk ask" in run(app / "wx-ask", code=1).stderr
     run("/usr/bin/python3", "-IB", "-c",
         "import sys; sys.path.insert(0, sys.argv[1]); from cli_anything.wechat.utils import ask",

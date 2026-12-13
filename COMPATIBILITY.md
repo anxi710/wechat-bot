@@ -36,27 +36,53 @@ cat /etc/os-release
 uname -m
 rpm -q wechat podman systemd plasma-desktop kwin python3 python3-pyqt6-base at-spi2-core
 ./wechat-bot --json status
-codex --version
+codex --version  # 使用 Codex 时运行
+claude --version  # 使用 Claude Code 时运行
 ```
 
 没有 RPM 的系统请用本机包管理器确认微信版本。`version` 为空表示未识别。Ubuntu 的 CI 任务只覆盖离线测试。没有验证其他发行版、其他微信版本、ARM、Windows、macOS、Wine 或宿主机原生 Wayland 窗口的自动发送。
 
 ## 模型与工具限制
 
-程序依次查找 `~/.local/bin/codex`、`/usr/local/bin/codex`、`/usr/bin/codex`。问答需要本机 ChatGPT 登录和相应模型权限。以下检查只读取 Codex 内置模型目录，确认能生成受限参数，不读取微信或调用云端模型。
+程序按顺序在 `~/.local/bin`、`/usr/local/bin`、`/usr/bin` 查找所选客户端 `codex` 或 `claude`。只需安装所选的一种。后端在进程启动时确定。请先核对[账号、费用和切换步骤](desktop/README.md#选择模型服务)。
+
+### Codex CLI
+
+默认后端使用 ChatGPT 登录。以下检查只读取 Codex 内置模型目录，确认能生成受限参数，不读取微信或调用云端模型。
 
 ```sh
-PYTHONPATH=agent-harness /usr/bin/python3 -B - <<'PY'
+WX_HARNESS=codex PYTHONPATH=agent-harness /usr/bin/python3 -B - <<'PY'
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from cli_anything.wechat.core.draft import MODEL, command, executable
+from cli_anything.wechat.core import codex
+from cli_anything.wechat.core.harness import executable
+
 with TemporaryDirectory() as path:
-    command(executable(), Path(path), dict(HOME=path, PATH="/usr/bin", LANG="C.UTF-8"), "ask")
-    print(MODEL, "本地模型目录检查通过")
+    env = dict(HOME=path, PATH="/usr/bin", LANG="C.UTF-8")
+    codex.prepare(executable(codex), Path(path), env, "test", {}, (), web=False)
+    print(codex.MODEL, "本地模型目录检查通过")
 PY
 ```
 
 目录字段、登录权限、模型名或 CLI 参数不匹配时，模型任务会失败或跳过。目录检查不能证明账号有调用权限。可用 `./wechat-bot stdin` 和一条虚构问题单独核实。确认提交后会使用模型额度。
+
+### Claude Code
+
+在断网容器中运行了 Claude Code 2.1.346，使用回环地址上的模拟 Anthropic API 验证回复、选区总结、意图判断、每日摘要、双图问答和网页检索的请求及响应。没有使用真实密钥、云端搜索结果或真实微信群。`sonnet` 是模型别名，具体版本由服务决定。
+
+常规请求使用 [`--bare` 非交互模式](https://code.claude.com/docs/en/headless)和空工具列表。该版本在 `--bare` 下无法使用 `WebSearch`。独立检索请求因此省略 `--bare`，只允许 `WebSearch`，不传群历史或照片。程序检查[启动参数](https://code.claude.com/docs/en/cli-reference)对应的工具列表、权限和结束事件。升级客户端后请重新验证。
+
+### 接入其他 Agent Harness
+
+[draft.py](agent-harness/cli_anything/wechat/core/draft.py) 组装提示词和上下文。[harness.py](agent-harness/cli_anything/wechat/core/harness.py) 统一管理进程、取消、超时、文本校验和检索来源核对。适配器只处理客户端协议。参考 [Claude Code 适配器](agent-harness/cli_anything/wechat/core/claude.py) 实现三个函数。
+
+| 接口 | 职责 |
+| --- | --- |
+| `credentials()` | 检查凭据，返回仅供模型子进程使用的环境变量。 |
+| `prepare(binary, root, env, instruction, payload, photos, *, web)` | 设置工具权限，返回参数列表和标准输入字节。用户消息和密钥不得进入命令行。 |
+| `parse(raw, *, web)` | 检查完成事件和工具使用，返回文本与本轮检索工具给出的网址集合。协议异常时拒绝输出。 |
+
+在 `harness.py` 的 `ADAPTERS` 和 [wx-desk](desktop/wx-desk) 中显式注册名称，同步更新[打包清单](desktop/build-cli.sh)。不要把选择值当作可执行命令。补齐[协议测试](agent-harness/cli_anything/wechat/tests/test_harness.py)、打包和服务切换测试，再用隔离环境验证客户端。
 
 ## 其他版本自行适配
 
@@ -64,11 +90,12 @@ PY
 
 ```text
 请在 WeChat Bot 源码根目录按 COMPATIBILITY.md 和 agent-harness/WECHAT.md 适配我的版本。
-先列出本机系统、架构、微信、桌面、无障碍接口和 Codex CLI 版本，和实机表逐项比对。
+先列出本机系统、架构、微信、桌面、无障碍接口和所选模型客户端版本，和实机表逐项比对。
 先用合成数据和隔离窗口写出失败用例。不要读取账号、私聊、群记录、凭据或现有绑定。
 以下路径相对 agent-harness/cli_anything/wechat/。
 窗口和控件看 utils/wechat_backend.py 与 utils/watch.py，群绑定和接续看 utils/ask.py。
-图片和点击坐标看 utils/photo.py 与 utils/private_x11.py，模型目录与工具权限看 core/draft.py。
+图片和点击坐标看 utils/photo.py 与 utils/private_x11.py。
+模型选择看 core/harness.py，工具权限看 core/codex.py 或 core/claude.py。
 只修改出现差异的适配层。保留唯一窗口、完整群标题、空输入框和写入前复核。
 失焦或切群时停发，回显不明时不重试。不要用固定屏幕坐标或放宽校验来通过测试。
 不要给模型终端或文件权限，不启动真实监听，不点击发送，不调用真实模型，不修改现有服务。

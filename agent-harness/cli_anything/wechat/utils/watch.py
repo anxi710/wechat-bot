@@ -14,6 +14,7 @@ import sys
 from PyQt6.QtCore import QCoreApplication, QEventLoop, Qt, QTimer
 
 from ..core.draft import drafting, NOTICE
+from ..core.harness import HARNESS
 from ..core.identity import BOT_NAME, DISPLAY
 from ..core.request import Refused, Request, checked, mark_time, now, reserve
 from . import wechat_backend as ui
@@ -98,11 +99,13 @@ def target(simulate, auto):
         return ui.CLIENT
     home = Path.home()
     client = home / "fake-wechat"
-    if (os.getenv("WX_ISOLATED_FIXTURE") != "1" or os.getenv("XDG_RUNTIME_DIR") != str(home)
+    binary = home / ".local/bin/codex"
+    if (HARNESS != "codex" or os.getenv("WX_ISOLATED_FIXTURE") != "1" or os.getenv("XDG_RUNTIME_DIR") != str(home)
             or not client.is_file() or client.samefile(sys.executable)
             or not filecmp.cmp(client, sys.executable, shallow=False)
-            or (home / ".local/bin/codex").resolve() != Path(__file__).resolve().parents[1] / "tests/fixture_codex.py"):
-        raise Refused("模拟只可用于项目隔离测试。")
+            or not binary.is_file() or not os.access(binary, os.X_OK)
+            or binary.resolve() != Path(__file__).resolve().parents[1] / "tests/fixture_codex.py"):
+        raise Refused("模拟仅支持项目隔离窗口和可执行的 Codex 测试替身。")
     return client
 
 

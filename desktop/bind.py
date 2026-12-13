@@ -14,6 +14,7 @@ stage = runtime / "stage"
 sys.path.insert(0, str(stage / "wechat-hermes-cli/agent-harness"))
 
 from cli_anything.wechat.core.draft import LOCAL_RISK
+from cli_anything.wechat.core.harness import PROVIDER
 from cli_anything.wechat.core.group_log import group_tag
 from cli_anything.wechat.core.memory import atomic_write
 from cli_anything.wechat.core.request import packet
@@ -31,7 +32,7 @@ def bind(container):
         sys.exit("请输入含人数的完整群标题。")
     print(LOCAL_RISK)
     print("请确认当前备用号和测试群。无法区分同名同人数的群，也无法验证发信人。"
-          "绑定不发消息。执行 wx-desk ask 后会记录、自动回复并将相关内容交给 OpenAI，公开搜索词可发给 Exa。")
+          f"绑定不发消息。执行 wx-desk ask 后会记录、自动回复并将相关内容交给 {PROVIDER}，公开搜索词可发给 Exa。")
     if input("确认成员知情并绑定此群，输入 BIND，回车取消。") != "BIND":
         return
     result = subprocess.run(["podman", "exec", "-i", container, "/bin/sh", "/session/cli.sh", "bind"],

@@ -11,6 +11,7 @@ RuntimeDirectory=hermes-wechat-service/stage
 RuntimeDirectoryMode=0700
 UMask=0077
 Environment=WX_PERSIST=1
+UnsetEnvironment=ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
 Environment=PATH=/usr/bin:/bin
 Restart=always
 RestartSec=8s

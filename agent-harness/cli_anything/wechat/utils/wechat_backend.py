@@ -15,11 +15,15 @@ if not CLIENT.is_file():
     CLIENT = OFFICIAL
 
 
+def helper_env():
+    return {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+
+
 def status():
     version = None
     if CLIENT.is_file() and shutil.which("rpm"):
         result = subprocess.run(["rpm", "-qf", "--qf", "%{VERSION}", str(CLIENT.resolve())],
-                                capture_output=True, timeout=5, text=True)
+                                capture_output=True, timeout=5, text=True, env=helper_env())
         if result.returncode == 0:
             version = result.stdout
     try:
@@ -48,7 +52,7 @@ def status():
 
 def clipboard():
     with subprocess.Popen(["wl-paste", "--no-newline", "--type", "text"],
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=helper_env()) as proc:
         end = time.monotonic() + 4
         raw = bytearray()
         try:
@@ -70,7 +74,7 @@ def clipboard():
 def copy(text):
     subprocess.run(["wl-copy", "--type", "text/plain;charset=utf-8"],
                    input=text.encode(), check=True, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.DEVNULL, timeout=4)
+                   stderr=subprocess.DEVNULL, timeout=4, env=helper_env())
 
 
 def single(items, error="无法确认唯一的活动测试窗口和消息选区，请改用手动复制。"):

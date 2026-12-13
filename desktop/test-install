@@ -42,6 +42,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     calls = home / "calls"
     paused = config / "paused"
     nickname = config / "bot-name"
+    harness = config / "harness"
     listener = home / "hermes-wechat.service"
     desktop = home / "hermes-wechat-desktop.service"
     for pattern in ("LICENSE", "wx-ask", "wx-hermes", "agent-harness/cli_anything/wechat/*.py",
@@ -80,7 +81,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
             daemon-reload) ;;
             *) exit 82 ;;
         esac""",
-        "podman": f"""case "$*" in
+        "podman": f"""test -z "${{ANTHROPIC_API_KEY+x}}" || exit 86
+        case "$*" in
             info\\ *) echo true ;;
             'image exists localhost/hermes-wechat-temporary:45') ;;
             'container exists '*) exit 1 ;;
@@ -96,6 +98,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
         "desktop-file-install": "exit 0",
         "vncviewer": "exit 84",
         "codex": "exit 85",
+        "claude": "exit 86",
     }.items():
         stub = commands / name
         stub.write_text(f'#!/bin/sh\nset -eu\necho "{name} $*" >> "$HOME/calls"\n{body}\n')
@@ -108,13 +111,13 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
         assert title not in proc.stdout + proc.stderr
         return proc.stdout
 
-    def bind(answer="BIND", response=reply, *, rejected=False):
+    def bind(answer="BIND", response=reply, *, rejected=False, claude=False):
         def attach():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
         master, slave = pty.openpty()
-        child = subprocess.Popen([desk, "bind"], env=env | dict(BIND_REPLY=json.dumps(response)),
+        child = subprocess.Popen([desk, "bind"], env=env | dict(BIND_REPLY=json.dumps(response), ANTHROPIC_API_KEY="synthetic"),
                                  cwd=home, stdin=slave, stdout=slave, stderr=slave, preexec_fn=attach)
         try:
             output = b""
@@ -128,8 +131,10 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
                     os.write(master, (title + "\n").encode())
                     sent = True
                 if sent and answer is not None and b"BIND" in output:
-                    for warning in ("Codex", "本地文件", "OpenAI", "Exa", "自动回复"):
+                    model, provider = ("Claude", "Anthropic") if claude else ("Codex", "OpenAI")
+                    for warning in (model, "本地文件", provider, "Exa", "自动回复"):
                         assert warning.encode() in output, output
+                    assert (b"OpenAI" if claude else b"Anthropic") not in output
                     os.write(master, (answer + "\n").encode())
                     answer = None
             assert title.encode() not in output, output
@@ -154,9 +159,12 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     assert not listener.exists() and not desktop.exists()
     assert "systemctl --user enable" not in calls.read_text()
     assert run(desk, "name").strip() == "hermes"
+    assert run(desk, "harness").strip() == "codex" and "codex" in run(desk, "status")
     no_bus.touch()
     run(desk, "name", "不应生效", ok=False)
     assert not nickname.exists()
+    run(desk, "harness", "claude", ok=False)
+    assert not harness.exists()
     no_bus.unlink()
     run(desk, "name", "小助理")
     for invalid in ("所有人", "全体成员", "EVERYONE", "bad name"):
@@ -181,9 +189,16 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     assert b"New release" not in (app / "service.sh").read_bytes()
     listener.touch()
     run(desk, "name", "另一个", ok=False)
+    run(desk, "harness", "claude", ok=False)
     bind(rejected=True)
     listener.unlink()
     assert bind(answer="") == 0
+    run(desk, "harness", "claude")
+    assert harness.read_text().strip() == run(desk, "harness").strip() == "claude"
+    assert not harness.stat().st_mode & 0o077
+    run(desk, "harness", "unknown", ok=False)
+    assert bind(answer="", claude=True) == 0
+    run(desk, "harness", "codex")
     assert "/session/cli.sh bind" not in calls.read_text()
     assert bind(response=reply | dict(binding="0"*64)) != 0
     assert bind(response=reply | dict(sidebar="0"*64)) != 0
@@ -195,6 +210,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     assert not (config / "ask.anchor").exists() and paused.is_file()
     (config / "ask.sidebar").write_text(sidebar)
     assert bind() == 0
+    assert paused.is_file() and not listener.exists()
+    run(source / "desktop/wx-desk", "ask", ok=False)
     assert paused.is_file() and not listener.exists()
     for root in (config, runtime, stage):
         assert json.loads((root / "ask.anchor").read_bytes()) == pin
@@ -213,18 +230,35 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
         assert warning in notice, notice
     assert listener.is_file() and not paused.exists()
     run(desk, "name", "另一个", ok=False)
+    run(desk, "harness", "claude", ok=False)
+    assert run(desk, "harness").strip() == "codex"
     assert nickname.read_text().strip() == "小助理"
     desktop.unlink()
     run(install, ok=False)
     assert b"New release" not in (app / "service.sh").read_bytes()
     run(desk, "pause")
     assert paused.is_file() and not listener.exists()
+    harness.write_text("bad")
+    run(desk, "ask", ok=False)
+    run(desk, "harness", ok=False)
+    run(desk, "pause")
+    run(desk, "harness", "claude")
+    run(desk, "ask", ok=False)
+    assert paused.is_file() and not listener.exists()
+    (config/"anthropic.key").write_text("fixture")
+    (config/"anthropic.key").chmod(0o600)
+    notice = run(desk, "ask")
+    for warning in ("Claude", "Anthropic", "本地文件", "群聊", "Exa", "自动回复"):
+        assert warning in notice, notice
+    assert "OpenAI" not in notice and "Codex" not in notice
+    run(desk, "pause")
     run(desk, "stop")
     run(install)
     assert b"New release" in (app / "service.sh").read_bytes()
     assert paused.is_file() and json.loads((config / "ask.anchor").read_bytes()) == pin
     assert nickname.read_text().strip() == "小助理"
+    assert run(desk, "harness").strip() == "claude"
     assert title not in calls.read_text()
     assert all(title.encode() not in path.read_bytes() for path in config.iterdir() if path.is_file())
-    assert not any(line.startswith(("codex ", "vncviewer ")) for line in calls.read_text().splitlines())
+    assert not any(line.startswith(("codex ", "claude ", "vncviewer ")) for line in calls.read_text().splitlines())
 print("Clean install, private binding, nickname, opt-in and upgrade guards OK")

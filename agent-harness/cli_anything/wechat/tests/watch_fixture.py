@@ -15,6 +15,7 @@ from cli_anything.wechat.utils import wechat_backend as ui
 
 home = Path.home()
 assert os.environ["WX_ISOLATED_FIXTURE"] == "1" and str(home) == os.environ["XDG_RUNTIME_DIR"]
+assert os.environ.get("WX_HARNESS", "codex") == "codex"
 assert not os.environ.get("WAYLAND_DISPLAY")
 cli = Path(__file__).resolve().parents[4] / "wx-hermes"
 exe = home / "fake-wechat"
@@ -729,6 +730,7 @@ if private:
 binary = home / ".local/bin/codex"
 binary.parent.mkdir(parents=True)
 binary.symlink_to(Path(__file__).resolve().with_name("fixture_codex.py"))
+assert os.access(binary, os.X_OK)
 shutil.copy(sys.executable, exe)
 bus = dbus.SessionBus()
 with subprocess.Popen(["/usr/libexec/at-spi-bus-launcher", "--launch-immediately"]) as launcher:

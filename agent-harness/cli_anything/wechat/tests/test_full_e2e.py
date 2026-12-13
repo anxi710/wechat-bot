@@ -12,7 +12,7 @@ import termios
 import unittest
 from unittest.mock import patch
 
-from cli_anything.wechat.core import draft
+from cli_anything.wechat.core import codex, draft, harness
 from cli_anything.wechat.core.request import Refused, Request, now
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -33,11 +33,15 @@ DRAFT = "周末活动待确认。\n请核对时间。"
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
-        self.env = dict(os.environ, HOME=tmp, XDG_RUNTIME_DIR=tmp, PATH="/nonexistent")
+        self.env = dict(HOME=tmp, XDG_RUNTIME_DIR=tmp, PATH="/nonexistent", LANG="C.UTF-8")
         binary = Path(tmp) / ".local/bin/codex"
         binary.parent.mkdir(parents=True)
         binary.symlink_to(Path(__file__).resolve().with_name("fixture_codex.py"))
+        self.assertTrue(os.access(binary, os.X_OK))
         self.invoked = Path(tmp) / "invoked"
+        claude = binary.with_name("claude")
+        claude.write_text('#!/bin/sh\n: > "${0%/*}/../../invoked"\nexit 1\n')
+        claude.chmod(0o700)
 
     def command(self, *args, data=b"", ok=True):
         proc = subprocess.run([CLI, "--json", *args], input=data, capture_output=True,
@@ -53,10 +57,25 @@ class EndToEnd(unittest.TestCase):
         return proc
 
     def test_help_and_status(self):
-        output = subprocess.check_output([ROOT / "wx-hermes", "--help"])
-        self.assertIn(b"clipboard", output)
-        self.assertFalse(self.command("status")["auto_send"])
-        self.assertEqual(self.command("inspect")["wechat_accessibility"], "未探测")
+        output = subprocess.check_output([ROOT / "wx-hermes", "--help"], env=self.env, text=True)
+        self.assertIn("clipboard", output)
+        self.assertIn("WX_HARNESS", output)
+        status = self.command("status")
+        self.assertFalse(status["auto_send"])
+        self.assertEqual((status["harness"], status["model"]), ("codex", "gpt-6.3-astra"))
+        self.env["WX_HARNESS"] = "claude"
+        status = self.command("inspect")
+        self.assertEqual(status["wechat_accessibility"], "未探测")
+        self.assertEqual((status["harness"], status["model"]), ("claude", "sonnet"))
+        self.assertFalse(self.invoked.exists())
+
+    def test_simulation_rejects_claude(self):
+        self.env.update(WX_HARNESS="claude", WX_ISOLATED_FIXTURE="1")
+        shutil.copy("/usr/bin/python3", Path(self.env["HOME"]) / "fake-wechat")
+        for options in ((), ("--auto",)):
+            result = self.command("watch", "--simulate", *options, ok=False)
+            self.assertIn("模拟", result["error"])
+        self.assertFalse(self.invoked.exists())
 
     def test_demo_round_trip(self):
         owner = self.launch("demo")
@@ -73,8 +92,6 @@ class EndToEnd(unittest.TestCase):
         self.command("take", "a" * 32, ok=False)
         self.command("stdin", data=b"\xff", ok=False)
         self.command("stdin", data=b"a" * 8193, ok=False)
-        self.env.pop("DISPLAY", None)
-        self.env.pop("WAYLAND_DISPLAY", None)
         self.command("clipboard", ok=False)
 
     def start_tty(self, *options, text=TEXT):
@@ -100,8 +117,19 @@ class EndToEnd(unittest.TestCase):
         return buf.decode().replace("\r\n", "\n")
 
     def test_cancel(self):
+        self.cancel_before_submit("OpenAI", "Codex")
+
+    def test_cancel_claude(self):
+        self.env.update(WX_HARNESS="claude", ANTHROPIC_API_KEY="synthetic")
+        self.cancel_before_submit("Anthropic", "Claude Code")
+
+    def cancel_before_submit(self, provider, client):
         owner = self.start_tty()
-        self.assertIn(TEXT, self.read_to("输入 OK"))
+        preview = self.read_to("输入 OK").partition("输入 OK")[0]
+        self.assertIn(TEXT, preview)
+        self.assertIn(provider, preview)
+        self.assertIn(client, preview)
+        self.assertFalse(self.invoked.exists())
         os.write(self.master, b"\n")
         self.assertEqual(owner.wait(3), 0)
         self.assertEqual(json.load(owner.stdout)["result"], "已取消")
@@ -112,8 +140,17 @@ class EndToEnd(unittest.TestCase):
         return (Path(self.env["XDG_RUNTIME_DIR"]) / "wx-hermes.recent").read_text()
 
     def test_private_request_and_mcp(self):
+        self.manual_round_trip()
+
+    def test_claude_manual_without_credentials(self):
+        self.env["WX_HARNESS"] = "claude"
+        self.manual_round_trip()
+
+    def manual_round_trip(self):
         owner = self.start_tty("--manual")
-        self.assertIn(TEXT, self.read_to("输入 OK"))
+        preview = self.read_to("输入 OK")
+        self.assertIn(TEXT, preview)
+        self.assertIn("MCP", preview)
         os.write(self.master, b"OK\n")
         key = re.search("[0-9a-f]{32}", self.read_to("[0-9a-f]{32}"))[0]
         self.command("take", key, ok=False)
@@ -188,7 +225,7 @@ class EndToEnd(unittest.TestCase):
         self.read_to("输入 OK")
         os.write(self.master, b"OK\n")
         self.assertNotEqual(owner.wait(4), 0)
-        self.assertEqual(json.load(owner.stdout), {"error": draft.FAILED})
+        self.assertEqual(json.load(owner.stdout), {"error": codex.FAILED})
         self.assertFalse(owner.stderr.read())
 
     def test_cancel_direct_wait(self):
@@ -202,7 +239,8 @@ class EndToEnd(unittest.TestCase):
 
     def test_direct_timeout(self):
         request = Request("timeout", "reply", now() + 10)
-        with patch.dict(os.environ, self.env), patch.object(draft, "TIMEOUT", .5):
+        with (patch.dict(os.environ, self.env, clear=True), patch.object(harness, "backend", codex),
+              patch.object(harness, "TIMEOUT", .5)):
             with self.assertRaisesRegex(Refused, "超时"), draft.drafting(request, False) as poll:
                 while request.draft is None:
                     poll()
@@ -214,4 +252,4 @@ class EndToEnd(unittest.TestCase):
                     b'{"type":"item.completed","item":{"type":"command_execution"}}',
                     b'{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"partial"}}'):
             with self.assertRaises(Refused):
-                draft.answer(raw)
+                harness.answer(codex, raw)

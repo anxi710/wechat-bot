@@ -9,7 +9,7 @@
 | 入口 | 读取或处理的内容 | 发送边界 |
 | --- | --- | --- |
 | `./wechat-bot status` 或 `inspect` | 软件包、可执行文件、GI 和 D-Bus 名称 | 不读聊天或剪贴板，不能判断登录状态 |
-| `./wechat-bot clipboard` 或 `stdin` | 本次剪贴板文字或标准输入 | 确认后提交给 OpenAI，审核后可复制，由用户手动发送 |
+| `./wechat-bot clipboard` 或 `stdin` | 本次剪贴板文字或标准输入 | 确认后提交给所选的 OpenAI 或 Anthropic 服务，审核后可复制，由用户手动发送 |
 | `./wechat-bot test-ui` | 隔离备用账号中指定会话的单一选中项 | 仅供检查选区和可见前缀 |
 | `./wechat-bot watch` | 指定窗口中新追加的疑似提及 | 默认复核一条，确认后只起草 |
 | `./wechat-bot watch --diagnose --terminal` | 消息列表变化和无障碍接口能力 | 只读，输出脱敏线索 |
@@ -18,9 +18,14 @@
 
 ## 单次起草与手动交稿
 
-前台先显示原文。用户确认后，程序在临时目录运行 [Codex exec](https://developers.openai.com/codex/noninteractive/)，使用现有 ChatGPT 登录和额度、临时主目录、只读沙箱以及 `--ephemeral` 和 `--ignore-user-config`。选区以 `untrusted_text` 放入标准输入中的 JSON。取消等待无法撤回已经提交的内容。
+前台先显示原文和服务信息。用户确认后，选区以 `untrusted_text` 放入标准输入中的 JSON，由宿主机上的命令行程序提交给选定的服务。取消等待无法撤回已经提交的内容。
 
-程序从 `codex debug models --bundled` 读取模型定义，生成临时 [模型目录配置](https://developers.openai.com/codex/config-reference/)，禁用命令、文件编辑、代码执行、搜索、插件、浏览器、MCP 服务和子代理。单次起草只接受完整的纯文本答复。模型配置不兼容、调用出错、出现工具事件或超过 90 秒时，程序拒绝交稿。正常结束或取消后清理请求临时目录。
+- Codex 是默认选项，也可显式执行 `WX_HARNESS=codex ./wechat-bot stdin`。程序在临时目录运行 [Codex exec](https://developers.openai.com/codex/noninteractive/)，使用现有 ChatGPT 登录和额度、临时主目录、只读沙箱以及 `--ephemeral` 和 `--ignore-user-config`。程序从 `codex debug models --bundled` 读取模型定义，生成临时[模型目录配置](https://developers.openai.com/codex/config-reference/)，禁用命令、文件编辑、代码执行、搜索、插件、浏览器、MCP 服务和子代理。
+- Claude Code 可用 `WX_HARNESS=claude ./wechat-bot stdin` 选择。程序固定传入 `sonnet`，使用 Anthropic API，不使用 Claude 订阅登录。前台优先读取 `ANTHROPIC_API_KEY`，未设置时才读[宿主机密钥文件](../SECURITY.md#claude-code-凭据)。实际云端调用尚未实测。
+
+[Claude Code 适配层](cli_anything/wechat/core/claude.py)使用[非交互模式](https://code.claude.com/docs/en/headless)和临时 `HOME`。起草、问答、意图判断和摘要使用 `--bare --restricted --tools ''`。程序还传入 `--disable-slash-commands`、`--no-session-persistence`、`--strict-mcp-config`、`--disallowedTools 'mcp__*'`、`--setting-sources ''` 和 `--permission-mode dontAsk`，并禁用 hooks 和自动记忆。独立检索的工具设置见下文。详见 [Claude Code 参数说明](https://code.claude.com/docs/en/cli-reference)。两种命令行程序都在宿主机上运行，工具限制无法替代系统权限隔离。请阅读[本地文件与凭据风险](../SECURITY.md)。
+
+单次起草只接受完整的纯文本答复。模型配置不兼容、调用出错、出现工具事件或等待超过 90 秒时，程序拒绝交稿，不会自动把原文改交另一家服务。正常结束或取消后清理请求临时目录。
 
 加上 `--manual` 时，前台通过 Linux 本地套接字等待同一系统用户用一次性取件码交接。MCP 服务通过标准输入输出处理一单，请求最多有效 5 分钟。关闭前台会停止等待，但已领取的内容无法撤回。详见[手动交稿技能](../skills/cli-anything-wechat/SKILL.md)。
 
@@ -52,6 +57,8 @@
 
 按[桌面端说明](../desktop/README.md)完成登录和群绑定。启动器通过 `wx-ask` 连接容器与宿主机。发送前核对微信进程、窗口、完整群标题、消息列表、空编辑框和发送按钮。如果启动时会话区为空，程序可按绑定信息定位唯一匹配的侧栏项，打开后再次核对完整标题。同名群或群人数变化可能影响识别。
 
+常驻服务默认使用 Codex。切换前先用 `wx-desk pause` 暂停，执行 `wx-desk harness claude` 或 `wx-desk harness codex`，确认群成员同意后再用 `wx-desk ask` 恢复。临时桌面可用 `WX_HARNESS=claude ./desktop/wx-desk ask`。两种后台入口都只从宿主机密钥文件读取 Anthropic 凭据。详见[切换常驻服务](../desktop/README.md#切换常驻服务)。
+
 后台实例默认昵称为 `hermes`。安装后先用 `wx-desk pause` 暂停监听，再用 `wx-desk name 小助手` 修改昵称。确认目标群后用 `wx-desk ask` 恢复监听，将下表中的 `@hermes` 换成 `@小助手`。昵称只用于匹配文字，群内任何人都能输入相同指令。
 
 | 群内消息 | 行为 |
@@ -77,15 +84,18 @@
 
 程序将已识别引用的第一行作为问题，其余引用内容只作不可信上下文。连续对话中，写入回答前可合并提问后 25 秒内且相隔不超过 12 条消息的补充，最多 6 条文字。若已开始生成，程序可取消等待并按补充后的内容重新生成。独立问题按顺序排队。最多排队 10 条，每分钟最多受理 10 个模型问题，等待超过 120 秒的问题会跳过。
 
-图片问题可关联最近一组连续照片。程序在私有桌面核对缩略图和复制动作，用 `xclip` 读取私有剪贴板中的 PNG，不跟随文件路径或读取宿主桌面剪贴板。按显示顺序最多提交 9 张，每张最多 12 MiB，合计最多 40 MiB。照片在模型调用期间暂存于 `/dev/shm`。无法核实整组图片时不提交残缺图片。
+图片问题可关联最近一组连续照片。程序在私有桌面核对缩略图和复制动作，用 `xclip` 读取私有剪贴板中的 PNG，不跟随文件路径或读取宿主桌面剪贴板。按显示顺序最多提交 9 张，每张最多 12 MiB，合计最多 40 MiB。Codex 读取 `/dev/shm` 中的临时图片文件。Claude Code 通过标准输入接收 Base64 编码的图片。无法核实整组图片时不提交残缺图片。
 
 ### 记录、模型与检索
 
 - 宿主机在 `~/.local/share/wechat-hermes/` 下按群校验值保存文字记录和每日摘要。目录权限为 `0700`，记录文件权限为 `0600`。图片只留占位文字，模型的文字回答也会进入记录。微信自身的客户端缓存单独保存。
 - 程序按上海时间每天 0、6、12、18 时分段，将新增群文字交给模型生成摘要。每日摘要长期保留。只有整个时段的原文全都满 72 小时、摘要核对通过且原文未变，才会在后续维护时清理该时段的原文。暂停期间不汇总，恢复后补齐已记录时段。
-- 语义判断、问答和摘要使用 OpenAI，消耗当前登录账号的额度。提问时可附最近 6 小时的原文、更早的摘要和关联照片。文字上下文按 200,000 字节预算优先保留较新的内容。即使助手最后没有回复，唤醒期间的普通发言也可能已经提交给 OpenAI 判断。
+- 语义判断、问答、关联照片和摘要由所选服务处理。Codex 使用 OpenAI 账号额度，Claude Code 消耗 Anthropic API 额度。提问时可附最近 6 小时的原文、更早的摘要和关联照片。文字上下文按 200,000 字节预算优先保留较新的内容。即使助手最后没有回复，唤醒期间的普通发言也可能已提交给所选服务。切换服务保留已有记录，历史文字和摘要可能交给新服务。
 - 上述模型不能调用终端、文件工具、浏览器或插件。独立检索从本题、补充和同轮已公开检索的关键词中选词，不接收整段群历史、摘要或照片。关键词仍可能包含敏感信息，请避免在提问中写入私人信息。
-- 近期查询可向 Exa 的 `mcp.exa.ai` 提交公开关键词、日期和站点限制，默认回看 90 天。程序最多取三条带日期的线索，再通过 Codex 原生搜索查证。回答中的链接须出现在本轮搜索结果中。网页发布日期依赖模型读取，登录后才能看到的内容可能无法核实。
+- 近期查询可向 Exa 的 `mcp.exa.ai` 提交公开关键词、日期和站点限制，默认回看 90 天。程序最多取三条带日期的线索，再由所选服务单独查证。回答中的链接须出现在本轮搜索结果中。网页发布日期依赖模型读取，登录后才能看到的内容可能无法核实。
+- 独立检索使用 Codex 原生搜索或 Claude Code 的 `WebSearch`。在 Claude Code 2.1.346 的隔离测试中，启用 `--bare` 后无法使用该工具。仅检索请求省略 `--bare`，使用 `--tools WebSearch --allowedTools WebSearch`，保留 `--restricted`、空设置来源、严格 MCP 配置，并禁用 hooks、斜杠命令和会话保存。程序核对本轮工具调用事件和 `tool_use_result.results` 中的来源链接。
+
+Claude Code 的验证使用官方 2.1.346 客户端和隔离容器内的本机回环模拟 API。该验证覆盖本地调用方式，未验证真实 Anthropic 云端登录、额度或搜索质量。
 
 ## 参考与致谢
 

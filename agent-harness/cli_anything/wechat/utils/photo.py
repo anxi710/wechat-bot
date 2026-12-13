@@ -105,7 +105,7 @@ def copy_photo(watch, row):
         time.sleep(.16)
         try:
             return subprocess.check_output(["/usr/bin/xclip", "-selection", "clipboard", "-o", "-target", "image/png"],
-                                           stderr=subprocess.DEVNULL, timeout=2)
+                                           stderr=subprocess.DEVNULL, timeout=2, env=ui.helper_env())
         except subprocess.SubprocessError:
             raise Refused(FAILED) from None
     finally:

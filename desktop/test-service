@@ -24,7 +24,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     guest = runtime/"stage/wechat-hermes-cli"
     for path in (app, config, units, guest, runtime/"bridge"):
         path.mkdir(parents=True, mode=0o700)
-    shutil.copyfile(base/"service.sh", app/"service.sh")
+    for name in ("service.sh", "wx-desk"):
+        shutil.copyfile(base/name, app/name)
     shutil.copyfile(base.parent/"agent-harness/cli_anything/wechat/core/identity.py", app/"identity.py")
     (units/"hermes-wechat.service").touch()
     display.bind(str(runtime/"bridge/desktop.sock"))
@@ -32,7 +33,14 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     for root in (config,runtime,guest.parent):
         (root/"ask.anchor").write_text("synthetic")
         (root/"ask.sidebar").write_text("c"*64)
-    (guest/"wx-ask").write_text('import os,sys; assert sys.argv[1:] == ["host","a"*64]; print("one listener", os.environ["WX_BOT_NAME"])')
+    backend = guest / "agent-harness/cli_anything/wechat/core/harness.py"
+    backend.parent.mkdir(parents=True)
+    backend.touch()
+    (guest/"wx-ask").write_text('''import os, sys
+assert sys.argv[1:] == ["host", "a"*64, os.environ["WX_HARNESS"]]
+assert "ANTHROPIC_API_KEY" not in os.environ
+print("one listener", os.environ["WX_BOT_NAME"], os.environ["WX_HARNESS"])
+''')
     # Commands ahead of system utilities are confined to the temporary home.
     for name, body in {
         "systemctl": """case "$*" in
@@ -40,9 +48,16 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
           *is-active*hermes-wechat.service) echo "${STATE:-active}"; exit "${CODE:-0}" ;;
         esac""",
         "systemd-notify": 'test "$1" = WATCHDOG=1',
+        "systemd-run": 'test -z "${ANTHROPIC_API_KEY+x}" && printf "%s\\n" "$@" > "$HOME/transient"',
         "sleep": "exit 42",
-        "podman": """case "$1" in
-          inspect) echo "hermes-wechat-assistant true ${OWNER:-private-v1} hermes-wechat-account" ;;
+        "podman": """test -z "${ANTHROPIC_API_KEY+x}" || exit 82
+        case "$1" in
+          container) test "$2" = exists ;;
+          inspect) case "$*" in
+            *"/bridge"*) echo "$HOME/hermes-wechat/bridge" ;;
+            *"/session"*) echo "$HOME/hermes-wechat/stage" ;;
+            *) echo "hermes-wechat-assistant true ${OWNER:-private-v1} hermes-wechat-account" ;;
+          esac ;;
           exec) case "$*" in *probe) exit "$PROBE";; esac ;;
           *) exit 81 ;;
         esac""",
@@ -59,9 +74,27 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
         assert result.returncode == code, (action, result.returncode, result.stderr)
         return result.stdout
 
-    assert "one listener hermes" in invoke("listen")
+    assert "one listener hermes codex" in invoke("listen", WX_HARNESS="claude")
+    (app/"service.sh").write_text("echo 'old service'; exit 0\n")
+    invoke("ask", 1, WX_HARNESS="claude")
+    shutil.copyfile(base/"service.sh", app/"service.sh")
+    backend.unlink()
+    invoke("listen", 1)
+    invoke("ask", 1)
+    backend.touch()
     (config/"bot-name").write_text("团子\n")
-    assert "one listener 团子" in invoke("listen")
+    harness = config / "harness"
+    harness.write_text("claude\n")
+    assert "one listener 团子 claude" in invoke("listen", WX_HARNESS="codex", ANTHROPIC_API_KEY="synthetic")
+    assert "claude" in invoke("status")
+    for bad in ("", "invalid", "codex\nclaude", "codex\x00claude"):
+        harness.write_text(bad)
+        invoke("listen", 1)
+        invoke("ask", 1)
+    harness.unlink()
+    harness.symlink_to(config / "missing")
+    invoke("listen", 1)
+    harness.unlink()
     assert "@团子 /ask" in invoke("--help")
     for level, phrase in ((10,"登录"),(11,"原群"),(12,"不会重试"),(13,"同步")):
         invoke("listen", 42, PROBE=str(level))
@@ -94,4 +127,20 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     invoke("listen", 42)
     assert "绑定" in (runtime/"state").read_text()
     invoke("test-reply", 1)
-print("Service startup, auth wait, duplicate guard, pause, resume, wrong target and uncertain delivery OK")
+
+    (units/"hermes-wechat.service").unlink()
+    runtime.rename(home/"hermes-wechat")
+    invoke("ask", 1, WX_PERSIST="0", WX_HARNESS="other")
+    assert not (home / "transient").exists()
+    invoke("ask", 1, WX_PERSIST="0", WX_HARNESS="claude", ANTHROPIC_API_KEY="synthetic")
+    (config/"anthropic.key").write_text("fixture")
+    (config/"anthropic.key").chmod(0o600)
+    notice = invoke("ask", WX_PERSIST="0", WX_HARNESS="claude", ANTHROPIC_API_KEY="synthetic")
+    assert "Anthropic" in notice and "OpenAI" not in notice
+    command = (home/"transient").read_text().splitlines()
+    assert "--setenv=WX_HARNESS=claude" in command and "synthetic" not in str(command)
+    assert command[-3:] == ["host", "a"*64, "claude"]
+    assert "claude" in invoke("status", WX_PERSIST="0", LEGACY="0")
+    invoke("ask", WX_PERSIST="0")
+    assert "--setenv=WX_HARNESS=codex" in (home/"transient").read_text().splitlines()
+print("Service startup, harness selection, auth wait, duplicate guard, pause, resume and delivery guards OK")

@@ -6,6 +6,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "agent-harness"))
 os.umask(0o077)
+os.environ.pop("ANTHROPIC_API_KEY", None)
+os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 if sys.argv[1:] == ["guest"]:
     from cli_anything.wechat.utils.ask import guest
     sys.exit(guest())
@@ -15,7 +17,7 @@ if sys.argv[1:] == ["probe"] and os.getenv("WX_PERSIST") == "1":
 if sys.argv[1:] == ["bind"] and os.getenv("WX_PERSIST") == "1":
     from cli_anything.wechat.utils.ask import bind
     sys.exit(bind())
-if len(sys.argv) == 3 and sys.argv[1] == "host":
+if len(sys.argv) == 4 and sys.argv[1] == "host" and sys.argv[3] == os.getenv("WX_HARNESS"):
     from cli_anything.wechat.core.ask import host
     host(sys.argv[2])
     sys.exit(0)

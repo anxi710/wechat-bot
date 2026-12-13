@@ -11,6 +11,7 @@ import socket
 import subprocess
 
 from .draft import drafting
+from .harness import HARNESS, PROVIDER, check_host
 from .group_log import GroupLog, HISTORY_LIMIT, group_tag, read_anchor
 from .identity import BOT_NAME, DISPLAY, HEADER
 from .memory import DailyMemory, atomic_write, digest, local_time, slot
@@ -31,7 +32,7 @@ STATUS = re.compile(MENTION + r"/status[ \u2005\u3000]*")
 HELP = re.compile(MENTION + r"/help[ \u2005\u3000]*")
 HELP_TEXT = (f"「{HEADER}」@{BOT_NAME} /ask <问题> 待机单问｜@{BOT_NAME} /chat 连聊 5 分钟｜/ask <问题> 或直接问续时｜"
              f"/stop 结束｜@{BOT_NAME} /status 状态｜@{BOT_NAME} /help 帮助。支持引用、1–9 张图。"
-             "待机仍记录，OpenAI 处理，公开搜索词可发 Exa。")
+             f"待机仍记录，{PROVIDER} 处理，公开搜索词可发 Exa。")
 CHAT_SECONDS = 300
 PHOTO_LIMIT = 12*1024*1024
 ALBUM_LIMIT = 40*1024*1024
@@ -635,8 +636,9 @@ def host(container):
         if state in ("待唤醒", "就绪") and not sent and not skipped:
             notify(b"READY=1\nWATCHDOG=1")
     command = ["/usr/bin/podman", "exec", "-i", "--env", f"WX_BOT_NAME={BOT_NAME}",
-               container, "/bin/sh", "/session/cli.sh", "ask"]
+               "--env", f"WX_HARNESS={HARNESS}", container, "/bin/sh", "/session/cli.sh", "ask"]
     try:
+        check_host()
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as proc:
             try:

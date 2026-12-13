@@ -5,6 +5,11 @@ label=io.hermes.wechat=private-v1
 listener=hermes-wechat.service
 desktop=hermes-wechat-desktop.service
 viewerroot=$base
+WX_HARNESS=codex
+if [[ $action != pause && $action != stop && ! ( $action == harness && $# == 2 ) ]]; then
+    [[ -x "$config" ]] || fail '无法读取服务配置目录。'
+    if [[ -e "$config/harness" || -L "$config/harness" ]]; then read_harness "$config/harness"; fi
+fi
 export WX_BOT_NAME=hermes
 if [[ -f "$config/bot-name" ]]; then
     WX_BOT_NAME=$(<"$config/bot-name")
@@ -20,9 +25,16 @@ require_paused() {
         *) fail '无法确认监听已停止，请核对用户服务。' ;;
     esac
 }
+save_setting() {
+    local tmp
+    tmp=$(mktemp "$config/.$1.XXXXXXXX")
+    printf '%s\n' "$2" > "$tmp"
+    mv -T "$tmp" "$config/$1"
+}
 bound() { [[ -s "$config/ask.anchor" && -s "$config/ask.sidebar" ]]; }
 same_binding() {
     local file
+    check_stage "$runtime/stage"
     for file in ask.anchor ask.sidebar; do
         cmp -s "$config/$file" "$runtime/$file" && cmp -s "$config/$file" "$runtime/stage/$file" ||
             fail '原群标记已变化，请停止桌面并核对绑定。'
@@ -73,7 +85,8 @@ watch_group() {
                     same_binding
                     printf '%s\n' '正在核对原群历史' > "$runtime/state"
                     : > "$runtime/ask.error"
-                    exec /usr/bin/python3 -IB "$runtime/stage/wechat-hermes-cli/wx-ask" host "$id"
+                    export WX_HARNESS
+                    exec /usr/bin/python3 -IB "$runtime/stage/wechat-hermes-cli/wx-ask" host "$id" "$WX_HARNESS"
                     ;;
                 10) state='等待手机确认登录。可从应用菜单打开「WeChat Bot 微信登录」，或运行 wx-desk open。' ;;
                 11) state='等待原群和空输入框，未发送' ;;
@@ -95,15 +108,24 @@ case "$action" in
         [[ $# == 2 ]] || fail '用法 wx-desk name 小助手'
         require_paused
         WX_BOT_NAME="$2" /usr/bin/python3 -IB "$base/identity.py"
-        tmp=$(mktemp "$config/.bot-name.XXXXXXXX")
-        printf '%s\n' "$2" > "$tmp"
-        mv -T "$tmp" "$config/bot-name"
+        save_setting bot-name "$2"
         printf '名称已保存为 %s。请自行设置微信的群昵称。监听仍暂停。\n' "$2"
+        exit 0
+        ;;
+    harness)
+        if [[ $# == 1 ]]; then printf '%s\n' "$WX_HARNESS"; exit 0; fi
+        [[ $# == 2 ]] || fail '用法 wx-desk harness [codex|claude]'
+        require_paused
+        check_harness "$2"
+        save_setting harness "$2"
+        printf '模型后端已保存为 %s。监听仍暂停。\n' "$2"
         exit 0
         ;;
     bind)
         require_paused
         container_id || fail '请先启动私有桌面，登录备用号并打开目标群。'
+        check_stage "$runtime/stage"
+        export WX_HARNESS
         exec /usr/bin/python3 -IB "$base/bind.py" "$id"
         ;;
     desktop|listen)
@@ -115,7 +137,7 @@ case "$action" in
         active=1
         state=$(service is-active "$listener") || active=0
         printf '微信桌面 %s · 监听服务 %s · 自启动 %s\n' "$(service is-active "$desktop")" "$state" "$(service is-enabled "$listener")"
-        printf 'Bot %s · ' "$WX_BOT_NAME"
+        printf 'Bot %s · 后端 %s · ' "$WX_BOT_NAME" "$WX_HARNESS"
         if ! bound; then echo '尚未绑定。登录并打开目标群后运行 wx-desk bind。'
         elif [[ -f $config/paused ]]; then
             echo '监听已暂停，wx-desk ask 恢复。'
@@ -161,7 +183,7 @@ case "$action" in
         container_id || fail '私有桌面尚未就绪。'
         ;;
     -h|--help)
-        echo 'wx-desk start | open | name [昵称] | bind | ask | pause | status | diagnose | stop'
+        echo 'wx-desk start | open | name [昵称] | harness [codex|claude] | bind | ask | pause | status | diagnose | stop'
         echo "仅限已绑定群。@$WX_BOT_NAME /ask <问题> 单问，@$WX_BOT_NAME /chat 连聊，/stop 结束，@$WX_BOT_NAME /status 查状态，@$WX_BOT_NAME /help 看用法。"
         exit 0
         ;;

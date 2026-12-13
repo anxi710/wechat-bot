@@ -11,6 +11,7 @@ ExecStart=%h/.local/lib/hermes-wechat/wx-desk listen
 WorkingDirectory=%h/.local/lib/hermes-wechat
 UMask=0077
 Environment=WX_PERSIST=1
+UnsetEnvironment=ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
 Environment=PATH=/usr/bin:/bin
 Restart=always
 RestartSec=5s

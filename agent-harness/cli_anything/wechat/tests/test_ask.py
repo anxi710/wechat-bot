@@ -1,4 +1,5 @@
 import io
+import os
 from concurrent.futures import Future
 import json
 from pathlib import Path
@@ -8,11 +9,15 @@ from unittest.mock import Mock, patch
 
 from cli_anything.wechat.core.ask import (ChatWindow, farewell, greeting, bridge, parse, read, reply,
                                           send, generate, HELP, HELP_TEXT, STATUS, status_reply)
-from cli_anything.wechat.core.draft import answer
+from cli_anything.wechat.core import codex, harness
+from cli_anything.wechat.core.harness import PROVIDER
 from cli_anything.wechat.core.request import Refused
 
 
 class AskTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("cli_anything.wechat.core.ask.DailyMemory.maintain"))
+
     def test_wake_renew_and_exact_timeout(self):
         gate = ChatWindow()
         for text in ("/chat", "@hermes /chat hey", "/ask 你好", "@hermes 你好", "> @hermes /chat",
@@ -94,7 +99,7 @@ class AskTests(unittest.TestCase):
         self.assertIsNone(parse(HELP_TEXT))
         self.assertFalse(STATUS.fullmatch(HELP_TEXT))
         for text in ("@hermes /ask <问题> 待机单问", "@hermes /chat", "5 分钟", "/stop",
-                     "@hermes /status", "@hermes /help", "引用", "图", "OpenAI", "Exa"):
+                     "@hermes /status", "@hermes /help", "引用", "图", PROVIDER, "Exa"):
             self.assertIn(text, HELP_TEXT)
         self.assertNotIn("\n", HELP_TEXT)
         self.assertLessEqual(len(HELP_TEXT), 160)
@@ -227,10 +232,12 @@ class AskTests(unittest.TestCase):
 
     @patch("cli_anything.wechat.core.ask.supplemental", return_value=[])
     def test_search_no_local_tools_or_group_history(self, _):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)),
+              patch.object(harness, "backend", codex), patch.dict(os.environ, {}, clear=True)):
             exe = Path(tmp)/".local/bin/codex"
             exe.parent.mkdir(parents=True)
             exe.symlink_to(Path(__file__).resolve().with_name("fixture_codex.py"))
+            self.assertTrue(os.access(exe, os.X_OK))
             photos = tuple(f"fixture-{n}".encode() for n in range(1, 6))
             self.assertEqual(generate("测试多图顺序", Mock(**{"poll.return_value": None}), [],
                                       photos), "五张顺序正确。")
@@ -255,10 +262,10 @@ class AskTests(unittest.TestCase):
     def test_only_web_search_events_may_precede_web_answers(self):
         for kind in ("command_execution", "file_change", "mcp_tool_call"):
             with self.assertRaises(Refused):
-                answer(json.dumps(dict(type="item.started", item=dict(type=kind))).encode(), web=True)
+                harness.answer(codex, json.dumps(dict(type="item.started", item=dict(type=kind))).encode(), web=True)
         with self.assertRaises(Refused):
-            answer(b'{"type":"item.completed","item":{"type":"agent_message","text":"x","phase":"final_answer"}}\n'
-                   b'{"type":"turn.completed"}', web=True)
+            harness.answer(codex, b'{"type":"item.completed","item":{"type":"agent_message","text":"x","phase":"final_answer"}}\n'
+                                  b'{"type":"turn.completed"}', web=True)
 
     def test_large_chinese_batch_stays_bounded_and_invalid_labels_are_silent(self):
         from contextlib import contextmanager

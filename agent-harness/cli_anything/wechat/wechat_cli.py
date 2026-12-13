@@ -22,15 +22,19 @@ def emit(data):
 @click.option("--json", "machine", is_flag=True, help="以 JSON 输出结果。")
 @click.pass_context
 def cli(ctx, machine):
-    """微信选区起草与前台单群监听。真实微信默认仅复核。"""
+    """微信选区起草与前台单群监听。真实微信默认仅复核。
+
+    设置 WX_HARNESS 选择起草工具，可用 codex（默认）或 claude。
+    """
     ctx.obj = machine
 
 
 @cli.command()
 def status():
-    """只查安装和环境能力，不读窗口或剪贴板。"""
+    """查看起草工具、模型和环境能力，不读窗口或剪贴板。"""
+    from .core.harness import HARNESS, MODEL
     from .utils import wechat_backend as backend
-    emit(backend.status())
+    emit(dict(backend.status(), harness=HARNESS, model=MODEL))
 
 
 cli.add_command(status, "inspect")
@@ -113,7 +117,7 @@ def terminal(tty, out, text, action, deadline, recent, file, manual):
 @click.option("--summary", is_flag=True, help="请求总结，默认起草回复。")
 @click.option("--manual", is_flag=True, help="改用手动 MCP 取件码。")
 def stdin_command(summary, manual):
-    """从标准输入读取原文，终端确认后交给 Codex 单次起草。"""
+    """从标准输入读取原文，在终端确认后起草回复或总结。"""
     text = read_input()
     with reserve() as file, open("/dev/tty") as tty, open("/dev/tty", "w", buffering=1) as out:
         recent = float(file.read() or 0) > now()
@@ -124,7 +128,7 @@ def stdin_command(summary, manual):
 @cli.command()
 @click.option("--manual", is_flag=True, help="改用手动 MCP 取件码。")
 def clipboard(manual):
-    """主动读取剪贴板，预览确认后交给 Codex 单次起草。"""
+    """主动读取剪贴板，预览确认后起草回复或总结。"""
     from .utils.dialog import run
     emit(dict(result=run(manual=manual)))
 

@@ -1,25 +1,60 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+export -n WX_HARNESS
 runtime=${XDG_RUNTIME_DIR:?请从登录的桌面会话运行}/hermes-wechat
 image=localhost/hermes-wechat-temporary:45
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 action=${1:-open}
 config=$HOME/.config/hermes-wechat
-warn_ask() {
-    printf '%s\n' '群内任何人都能触发自动回复。待机仍记录群聊。群文字和关联照片可发给 OpenAI，公开检索词可发给 Exa。' \
-        'Codex 在宿主机使用你的登录和额度。工具限制失效时，本地文件可能被读取或泄露。只在成员知情同意的群启用。'
+check_harness() {
+    [[ $1 == codex || $1 == claude ]] || fail '模型后端只能是 codex 或 claude。'
 }
+read_harness() {
+    [[ -f $1 && ! -L $1 ]] || fail '无法读取模型后端配置。'
+    WX_HARNESS=''
+    # A single name with optional LF ends at EOF. Reject a NUL or an eighth character.
+    if IFS= read -r -d '' -n 8 WX_HARNESS < "$1"; then fail '模型后端配置损坏。'; fi
+    WX_HARNESS=${WX_HARNESS%$'\n'}
+    check_harness "$WX_HARNESS"
+}
+check_stage() {
+    [[ -f "$1/wechat-hermes-cli/agent-harness/cli_anything/wechat/core/harness.py" ]] ||
+        fail '桌面仍在使用旧版 CLI，请停止桌面并更新后重新启动。'
+}
+warn_ask() {
+    local provider risk
+    case "$WX_HARNESS" in
+        codex) provider=OpenAI; risk='Codex 使用宿主机登录和额度。' ;;
+        claude)
+            local key=$config/anthropic.key
+            [[ -f $key && ! -L $key && -s $key && -r $key ]] ||
+                fail '请先配置宿主机密钥文件 ~/.config/hermes-wechat/anthropic.key。'
+            provider=Anthropic
+            risk='Claude Code 使用宿主机私有文件 ~/.config/hermes-wechat/anthropic.key，调用 API 会产生费用。'
+            ;;
+    esac
+    printf '%s\n' "群内任何人都能触发自动回复。待机仍记录群聊。群文字和关联照片可发给 $provider，公开检索词可发给 Exa。" \
+        "${risk}工具限制失效时，本地文件可能被读取或泄露。只在成员知情同意的群启用。"
+}
+base=$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")
 if [[ -f "$HOME/.config/systemd/user/hermes-wechat.service" ]]; then
-    base=$HOME/.local/lib/hermes-wechat
+    installed=$HOME/.local/lib/hermes-wechat
+    if [[ $action != pause && $action != stop && $base != "$installed" ]]; then
+        cmp -s "$base/wx-desk" "$installed/wx-desk" && cmp -s "$base/service.sh" "$installed/service.sh" ||
+            fail '当前源码与已安装服务版本不一致。请先暂停、停止桌面并重新安装。'
+    fi
+    base=$installed
     runtime=$XDG_RUNTIME_DIR/hermes-wechat-service
     mkdir -p "$runtime"
     source "$base/service.sh"
 elif [[ ${WX_PERSIST:-0} == 1 ]]; then
     fail '常驻服务未安装。'
 else
-    base=$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")
     mkdir -p "$runtime"
+    WX_HARNESS=${WX_HARNESS-codex}
+    if [[ $action != pause && $action != stop ]]; then check_harness "$WX_HARNESS"; fi
     export WX_BOT_NAME=${WX_BOT_NAME-hermes}
     /usr/bin/python3 -IB "$base/../agent-harness/cli_anything/wechat/core/identity.py"
 fi
@@ -88,27 +123,37 @@ case "$action" in
     status)
         podman inspect --format '临时桌面 {{.Name}} · {{.State.Status}}' "$id"
         if running; then
-            printf '监听已开 · '
+            read_harness "$runtime/ask.harness"
+            printf '后端 %s · 监听已开 · ' "$WX_HARNESS"
             cat "$runtime/ask.status"
         else
-            printf '%s\n' '自动回复未运行。'
+            printf '后端 %s · 自动回复未运行。\n' "$WX_HARNESS"
             if [[ -f "$runtime/ask.error" ]]; then cat "$runtime/ask.error"; fi
         fi
         printf '%s\n' '关闭查看窗口不退出账号。停止容器会删除临时登录和容器内的数据。'
         ;;
     ask)
-        if running; then printf '%s\n' '原群监听已开启。'; cat "$runtime/ask.status"; exit 0; fi
+        if running; then
+            read_harness "$runtime/ask.harness"
+            printf '原群监听已开启，后端 %s。更换前请先暂停。\n' "$WX_HARNESS"
+            cat "$runtime/ask.status"
+            exit 0
+        fi
         stage=$(podman inspect --format '{{range .Mounts}}{{if and (eq .Destination "/session") (not .RW)}}{{.Source}}{{end}}{{end}}' "$id")
         [[ "$stage" == "${socket%/bridge/desktop.sock}/stage" && -O "$stage" && -f "$stage/wechat-hermes-cli/wx-ask" ]] || fail '私有目录或监听器不可用。'
+        check_stage "$stage"
         warn_ask
         : > "$runtime/ask.error"
+        export WX_HARNESS
         if ! systemd-run --user --quiet --collect --unit="$unit" --setenv="WX_BOT_NAME=$WX_BOT_NAME" --property=Type=notify \
+            --setenv="WX_HARNESS=$WX_HARNESS" --property='UnsetEnvironment=ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN' \
             --property=TimeoutStartSec=25s --property=TimeoutStopSec=5s --property=Restart=no \
             --property=StandardOutput=null --property=StandardError=null \
-            /usr/bin/python3 -IB "$stage/wechat-hermes-cli/wx-ask" host "$id"; then
+            /usr/bin/python3 -IB "$stage/wechat-hermes-cli/wx-ask" host "$id" "$WX_HARNESS"; then
             [[ ! -s "$runtime/ask.error" ]] || cat "$runtime/ask.error" >&2
             fail '自动回复未能启动。请检查原群以及输入框。'
         fi
+        printf '%s\n' "$WX_HARNESS" > "$runtime/ask.harness"
         printf '%s\n' "监听就绪。@$WX_BOT_NAME /ask 单问，@$WX_BOT_NAME /chat 连聊，/stop 结束对话。wx-desk status 查看状态，wx-desk pause 暂停监听。"
         ;;
     stop)

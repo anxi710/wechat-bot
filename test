@@ -1,10 +1,11 @@
 #!/bin/sh
 set -eu
-unset WX_BOT_NAME
 cd "$(dirname "$0")"
 tests=agent-harness/cli_anything/wechat/tests
+test -x "$tests/fixture_codex.py"
 export PYTHONPATH="$PWD/agent-harness"
-/usr/bin/python3 -B -m unittest discover -s "$tests" -v
+env -i PATH=/usr/bin LANG=C.UTF-8 HOME=/nonexistent PYTHONPATH="$PYTHONPATH" WX_HARNESS=codex \
+    /usr/bin/python3 -B -m unittest discover -s "$tests" -v
 
 isolated() {
     runtime=$(mktemp -d)
@@ -15,7 +16,7 @@ isolated() {
             WX_PRIVATE_FIXTURE="$2" /usr/bin/python3 "$tests/watch_fixture.py"
     fi
     env -i USER="$(id -un)" PATH=/usr/bin XDG_DATA_DIRS=/usr/local/share:/usr/share LANG=C.UTF-8 HOME="$runtime" XDG_RUNTIME_DIR="$runtime" \
-        PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PYTHONPATH" WX_ISOLATED_FIXTURE=1 \
+        PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PYTHONPATH" WX_ISOLATED_FIXTURE=1 WX_HARNESS=codex \
         XDG_CURRENT_DESKTOP=unknown GIO_USE_VFS=local \
         timeout 75s dbus-run-session -- "$@"
     rm -rf -- "$runtime"
