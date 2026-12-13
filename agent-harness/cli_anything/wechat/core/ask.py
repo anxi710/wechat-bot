@@ -2,7 +2,6 @@
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import base64
-import json
 import os
 from pathlib import Path
 import re
@@ -11,41 +10,22 @@ import subprocess
 
 from .draft import drafting
 from .harness import HARNESS, PROVIDER, check_host
-from .group_log import GroupLog, HISTORY_LIMIT, group_tag, read_anchor
+from .group_log import GroupLog, group_tag, read_anchor
 from .intent import IntentBatch, MAX_BATCH, valid_labels
 from .identity import BOT_NAME, DISPLAY, HEADER
-from .jobs import AnswerJobs, MAX_PENDING, Question
-from .memory import DailyMemory, atomic_write, digest, local_time, slot
+from .jobs import AnswerJobs, Question
+from .memory import DailyMemory, local_time, slot
+from .protocol import (ALBUM_LIMIT, HELP, MAX_DETAILS, MAX_PHOTOS, PHOTOS, PHOTO_LIMIT, STATUS,
+                       STOP, WAKE, message_parts, parse, read, reply, send, supplement)
+from .recovery import Recovery
 from .voice import farewell, greeting
 from .web import public_query, sourced_reply, supplemental
 from .request import LIMIT, Refused, Request, checked, encode_json, now, packet
 
-NICK = re.escape(BOT_NAME)
-MENTION = rf"@{NICK}[ \u2005\u3000]+"
-COMMAND = re.compile(rf"(?:{MENTION})?/ask(?:[ \u2005\u3000]+(.*))?")
-NAME = re.compile(rf"(?:@?{NICK}[ \u2005\u3000，,：:！!、]+|{NICK}(?=你|帮我|请问))(.+)", re.I | re.ASCII)
-PHOTOS = ("Image", "Photo", "[Image]", "图片", "[图片]", "照片")
-RECALL = re.compile(r".{1,80}(?:撤回了一条消息| recalled a message| recalled a message\.)")
-QUOTE = re.compile(r"(?:Quote [^\n\t]{1,64}'s message|引用(?:了)?[^\n\t]{1,64}的消息)[:：][ \u2005\u3000]*(\S.*)", re.S)
-WAKE = re.compile(MENTION + r"/chat[ \u2005\u3000]*")
-STOP = re.compile(r"/stop[ \u2005\u3000]*")
-STATUS = re.compile(MENTION + r"/status[ \u2005\u3000]*")
-HELP = re.compile(MENTION + r"/help[ \u2005\u3000]*")
 HELP_TEXT = (f"「{HEADER}」@{BOT_NAME} /ask <问题> 待机单问｜@{BOT_NAME} /chat 连聊 5 分钟｜/ask <问题> 或直接问续时｜"
              f"/stop 结束｜@{BOT_NAME} /status 状态｜@{BOT_NAME} /help 帮助。支持引用、1–9 张图。"
              f"待机仍记录，{PROVIDER} 处理，公开搜索词可发 Exa。")
 CHAT_SECONDS = 300
-PHOTO_LIMIT = 12*1024*1024
-ALBUM_LIMIT = 40*1024*1024
-MAX_PHOTOS = 9
-MAX_LINE = ALBUM_LIMIT*4//3+4096
-MAX_DETAILS = 6
-DETAIL = re.compile(r"(?:补充(?:一下|一句|说)?|更正|纠正|勘误|说错了|打错了|刚才说错|应该是|我说的(?:是|那个)|"
-                    r"我的意思是|我是指|指的是|具体是|是这几(?:个|位)|就是这几(?:个|位)|还有这(?:个|张|些)|"
-                    r"再加(?:上|个|一条)|漏了(?:个|一条)|对了还有|准确地说|改成|换成|不是.+?是|"
-                    r"只(?:要|看|查|搜|考虑|限)|限定(?:在|为)|范围是|时间(?:是|改成|限定)|地点(?:是|改成)|"
-                    r"预算(?:是|在|不超过|[0-9一二三四五六七八九十两])|不超过[0-9一二三四五六七八九十两]|"
-                    r"(?:最?近|过去)(?:半|[0-9一二三四五六七八九十两]+个?)[天周年月](?:的|内|就行|以内|[。！!])*$)")
 PHOTO_ERROR = "这组图我没能完整读到。请把照片连续发完再提问，每组最多 9 张，单张不超过 12 MiB。"
 
 
@@ -116,60 +96,6 @@ def checked_photos(images):
     return photos
 
 
-def message_parts(text):
-    first, separator, rest = checked(text).partition("\n")
-    if not separator:
-        return first, None
-    match = QUOTE.fullmatch(rest)
-    return (first, match[1]) if match else ("", None)
-
-
-def parse(text, *, natural=False, standby=False):
-    try:
-        first = message_parts(text)[0]
-    except (Refused, UnicodeError):
-        return None
-    match = COMMAND.fullmatch(first)
-    if standby and not (match and first.startswith("@")):
-        return None
-    named = NAME.fullmatch(first) if not match else None
-    if match:
-        body = (match[1] or "").strip(" \u2005\u3000")
-    elif named:
-        body = named[1].strip()
-        if not body or body.startswith(("/", "／")) or RECALL.fullmatch(first):
-            return None
-    elif (natural and first and first not in PHOTOS and not RECALL.fullmatch(first)
-          and not first.lstrip().startswith(("/", "／", "[", "【", "「", ">", "＞"))
-          and not re.search(r"/(?:ask|chat|stop|status|help)\b", first)
-          and first.lower() != BOT_NAME.lower()):
-        body = first
-    else:
-        return None
-    if re.search(r"[@＠]", body):
-        return supplement(text) if match else None
-    if re.search(r"[\n\t\u200d]", body) or body.startswith((">", "＞", "「", "引用", "转发", "回复：")):
-        return None
-    return body or "/ask"
-
-
-def supplement(text):
-    """Only attach explicit corrections to an open question. Never create a request."""
-    try:
-        match = COMMAND.fullmatch(checked(text)) or NAME.fullmatch(text)
-    except (Refused, UnicodeError):
-        return None
-    body = (match[1] or "") if match else text
-    if (not DETAIL.match(body) or len(body) > 600 or re.search(r"[\n\t\r]|/ask|/chat|/stop|[@＠](?:所有人|all\b)", body, re.I)
-            or body.endswith(("?", "？"))):
-        return None
-    if re.search(r"[@＠]", body):
-        if not re.fullmatch(r"[^@＠]{1,48}(?:[@＠][^@＠\s]{1,36}[ \u2005\u3000]*){1,12}", body):
-            return None
-        body = re.sub(r"[@＠]", " ", body)
-    return " ".join(body.split())
-
-
 def model_text(proc, cancel, request, **context):
     if cancel and cancel.is_set():
         raise Refused("本轮已结束。")
@@ -202,29 +128,6 @@ def classify(proc, context, parent, lines, cancel):
     except Refused:
         pass
     return silent
-
-
-def reply(text):
-    line = " ".join(checked(text).split())
-    if (len(line) > 500 or re.search(r"[@＠\u200d]", line) or parse(line) is not None
-            or STOP.fullmatch(line) or line == "/help"):
-        raise Refused("模型输出不适合单条自动发送。")
-    return line
-
-
-def read(stream):
-    line = stream.readline(MAX_LINE + 1)
-    if not line or len(line) > MAX_LINE or not line.endswith(b"\n"):
-        raise Refused("本机连接已断开或数据过长。")
-    data = json.loads(line)
-    if not isinstance(data, dict):
-        raise Refused("本机数据格式不符。")
-    return data
-
-
-def send(stream, **fields):
-    stream.write(packet(fields) + b"\n")
-    stream.flush()
 
 
 def web_reply(query, draft, on_search=None):
@@ -277,122 +180,6 @@ def deliver(proc, key, question, limited, photos, cancel, details):
         send(proc.stdin, id=key, answer=answer)
 
 
-def reconnect(proc, log, baseline):
-    if not isinstance(baseline, list) or len(baseline) > HISTORY_LIMIT:
-        raise Refused("历史记录大小异常。")
-    rows = [checked(text) for text in baseline]
-    boundary = log.boundary(rows)
-    for _ in range(32):
-        if boundary is not None or len(rows) >= HISTORY_LIMIT:
-            break
-        send(proc.stdin, history="older")
-        older = read(proc.stdout)
-        chunk = older.get("rows")
-        if (older.get("event") != "older" or not isinstance(chunk, list)
-                or len(chunk) > HISTORY_LIMIT or type(older.get("end")) is not bool):
-            raise Refused("历史记录响应异常。")
-        rows = ([checked(text) for text in chunk] + rows)[-HISTORY_LIMIT:]
-        boundary = log.boundary(rows)
-        if older["end"]:
-            break
-    send(proc.stdin, history="done")
-    if read(proc.stdout) != {"event": "restored"}:
-        raise Refused("未回到原群底部，未写入补读内容。")
-    if boundary is None:
-        return "历史未接续，保留原记录，未重放旧指令", None
-    count = log.recover(rows, boundary)
-    if boundary == 0:
-        return "已建立原群起点", []
-    return (f"已接续，补入 {count} 条" if count else "历史已核对"), rows[-count:] if count else []
-
-
-class Recovery:
-    """Save only request fingerprints. Retire a question before permitting the first write."""
-    def __init__(self, path, group):
-        self.path, self.group = path, group
-        self.last, self.waiting = 0, {}
-        self.singles = {}
-        if path and path.is_file() and not path.is_symlink() and not path.stat().st_mode & 0o077:
-            try:
-                data = json.loads(path.read_bytes())
-                if (data["group"] == group and 0 <= local_time().timestamp()-data["last"] <= 1800
-                        and isinstance(data["waiting"], dict) and len(data["waiting"]) <= MAX_PENDING
-                        and all(re.fullmatch("[0-9a-f]{64}", v) for v in data["waiting"].values())):
-                    # Older records were created exclusively during continuous chats.
-                    self.last = data["last"] if data.get("awake", True) is True else 0
-                    self.waiting = data["waiting"]
-            except (KeyError, TypeError, ValueError):
-                pass
-
-    def save(self):
-        if not self.path:
-            return
-        if self.last or self.waiting:
-            atomic_write(self.path, packet(dict(group=self.group, last=self.last or local_time().timestamp(),
-                                                awake=bool(self.last), waiting=self.waiting)))
-        else:
-            self.path.unlink(missing_ok=True)
-
-    def chat(self, active):
-        self.last = local_time().timestamp() if active else 0
-        if not active:
-            self.waiting.clear()
-        self.save()
-
-    def add(self, key, row, offset=0):
-        tag = digest(row)
-        if offset in self.singles:
-            old = self.singles[offset]
-            if self.waiting.get(old) != tag or (key != old and key in self.waiting):
-                raise Refused("单次补答的原记录已变化。")
-            del self.waiting[old]
-        self.waiting[key] = tag
-        if self.last:
-            self.last = local_time().timestamp()
-        self.save()
-
-    def retire(self, key):
-        if self.waiting.pop(key, None):
-            self.save()
-
-    def batch(self, memory, missing, baseline, awake):
-        self.singles.clear()
-        if missing is None or any(STOP.fullmatch(t) for t in missing):
-            self.chat(False)
-            return []
-        length = len(missing)
-        previous = {tag: key for key, tag in self.waiting.items()}
-        self.waiting.clear()
-        standby = not (awake or self.last)
-        if standby and not previous:
-            return []
-        if length > len(baseline) or (length and missing != baseline[-length:]):
-            return []
-        # Stop at every settled question, including repeated commands with identical text.
-        if previous:
-            rows = memory.log.tail(len(baseline))
-            for offset in range(length+1, min(len(baseline), len(rows))+1):
-                row = rows[-offset]
-                text = row["text"]
-                if baseline[-offset] != text or STOP.fullmatch(text) or WAKE.fullmatch(text):
-                    break
-                if parse(text, standby=standby):
-                    if (tag := digest(row)) in previous:
-                        length = offset
-                        if standby:
-                            # Keep each old ID until the guest confirms its replacement.
-                            self.singles[offset] = previous[tag]
-                            self.waiting[previous[tag]] = tag
-                    elif not supplement(text):
-                        break
-        tail = baseline[-length:] if length else []
-        if (standby and not self.singles) or not any(parse(text) for text in tail):
-            if not awake:
-                self.chat(False)
-            return []
-        return tail
-
-
 def admitted(times):
     instant = now()
     while times and times[0] < instant-60:
@@ -420,25 +207,13 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
     log = GroupLog(anchor["container"] if anchor else container, start["binding"])
     memory = DailyMemory(log)
     recovery = Recovery(recovery_path, log.path.stem)
-    connection = ""
-    batch = []
+    awake = start["awake"]
     if start["history"]:
-        connection, missing = reconnect(proc, log, start["baseline"])
-        connection += " · "
-        batch = recovery.batch(memory, missing, start["baseline"], start["awake"])
-        if missing is None or any(STOP.fullmatch(t) for t in missing):
-            start["awake"] = False
-        elif batch and recovery.last:
-            start["awake"] = True
-        if start["awake"] and not recovery.last:
-            recovery.chat(True)
-        plan = dict(resume=batch, awake=start["awake"], connected=missing is not None)
-        if recovery.singles:
-            plan["singles"] = list(recovery.singles)
-        send(proc.stdin, **plan)
+        connection, awake = recovery.restore(proc, log, start["baseline"], awake)
     else:
+        connection = ""
         log.sync(start["baseline"])
-    ready = "就绪" if start["awake"] else "待唤醒"
+    ready = "就绪" if awake else "待唤醒"
     del start
     sent = skipped = 0
     calls, routes = deque(), deque()
@@ -497,11 +272,7 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                     status("摘要失败，保留原文并继续监听", sent, skipped, detail)
             elif kind in ("line", "resume"):
                 text = checked(data["text"])
-                offset = data.get("offset") if kind == "resume" else 0
-                if kind == "resume" and (type(offset) is not int or not 0 < offset <= len(batch)
-                        or batch[-offset] != text or not key
-                        or (recovery.singles and offset not in recovery.singles)):
-                    raise Refused("补答与原群断点不符。")
+                offset = recovery.offset(data) if kind == "resume" else 0
                 if key is not None:
                     standby = ready == "待唤醒"
                     question = parse(text, standby=standby)
@@ -510,10 +281,7 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                         raise Refused("原群问题序号或正文不符。")
                     history, memories = memory.context(local_time())
                     if offset:
-                        if history[-offset:] != batch[-offset:]:
-                            raise Refused("补答记录已改变。")
-                        history = history[:-offset]
-                        batch[-offset] = None
+                        history = recovery.consume(history, offset)
                     jobs.pending[key] = Question(question, prior(text, history), memories,
                                                  {} if standby else session, recovered=bool(offset))
                 record = log.tail(offset)[0] if offset else log.append(text, request_id=key)

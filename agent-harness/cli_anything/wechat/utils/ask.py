@@ -12,16 +12,17 @@ from types import SimpleNamespace
 
 from PyQt6.QtCore import QCoreApplication, QEventLoop, QTimer
 
-from ..core.ask import (ChatWindow, HELP, HELP_TEXT, MAX_PENDING, RECALL, STATUS, STOP, WAKE,
-                        farewell, greeting, parse, read, reply, send, status_reply)
+from ..core.ask import ChatWindow, HELP_TEXT, farewell, greeting, status_reply
 from ..core.group_log import CONTEXT, HISTORY_LIMIT, group_tag, read_anchor, recordable
 from ..core.identity import BOT_NAME
 from ..core.intent import Candidates
+from ..core.protocol import HELP, RECALL, STATUS, STOP, WAKE, parse, read, reply, send
 from ..core.request import LIMIT, Refused, checked, now
 from . import wechat_backend as ui
 from .private_x11 import PrivateDesktop, click_once, fit_history, server_pid, target_point, x
-from .watch import FIXED, TIME_ROW, Watch, matched_end, overlap, row_keys, target
-from .photo import PHOTOS, Pages, album
+from .watch import FIXED, TIME_ROW, Watch, overlap, row_keys, target
+from .photo import PHOTOS, album
+from .recovery import backfill, check_history
 from .replies import ReplyQueue
 
 
@@ -141,11 +142,6 @@ def bound_title(desktop, client):
     return title
 
 
-def gap_boundary(old, extra, current):
-    """Find a unique end of the old screen in the recovered prefix."""
-    return matched_end(old, extra + current[:1], len(extra)+1)
-
-
 class CancelWrite(Exception):
     pass
 
@@ -182,67 +178,7 @@ class AskWatch(Watch):
                    baseline=self.readable(self.items, HISTORY_LIMIT if resume else CONTEXT),
                    awake=bool(self.chat.until), history=resume)
         if resume:
-            self.check_history()
-
-    def check_history(self):
-        pages = None
-        try:
-            while True:
-                request = read(sys.stdin.buffer)
-                if request == {"history": "done"}:
-                    break
-                if request != {"history": "older"}:
-                    raise Refused("历史补读请求无效。")
-                if pages is None:
-                    pages = Pages(self, startup=True)
-                    if self.visible(pages.rows) != self.rows:
-                        raise Refused("历史补读前微信视图已变化。")
-                first = pages.first
-                try:
-                    while pages.first == first and pages.older():
-                        pass
-                    rows = pages.rows[:first-pages.first]
-                except Refused:
-                    rows = []
-                emit_event("older", rows=self.readable(rows, HISTORY_LIMIT), end=not rows)
-        finally:
-            if pages:
-                pages.restore()
-        latest = self.visible(self.snapshot())
-        end = overlap(self.rows, latest, allow_trim=True)
-        self.last = now()
-        emit_event("restored")
-        plan = read(sys.stdin.buffer)
-        batch = plan.get("resume")
-        singles = plan.pop("singles", None)
-        if (set(plan) != {"resume", "awake", "connected"} or type(plan["awake"]) is not bool
-                or type(plan["connected"]) is not bool
-                or (singles is not None) != (bool(batch) and not plan["awake"])
-                or not isinstance(batch, list) or len(batch) > HISTORY_LIMIT):
-            raise Refused("无法确认补答范围。")
-        self.connected = plan["connected"]
-        if not plan["awake"]:
-            self.chat.update(0)
-        if batch:
-            self.resume(batch, end, singles=singles)
-
-    def resume(self, batch, end, *, singles=None):
-        # The host identified the gap. Independently match every visible row before enqueuing.
-        rows = self.items[end-len(batch):end]
-        if (len(batch) > end or len(rows) != len(batch) or not any(parse(t) for t in batch)
-                or any(not self.plain(row) or row.get_name() != text or STOP.fullmatch(text)
-                       for row, text in zip(rows, batch))):
-            raise Refused("原群补答的消息顺序不符。")
-        if singles is None:
-            self.chat.accept(f"@{BOT_NAME} /chat", now())
-        elif (self.chat.until or not isinstance(singles, list) or not 1 <= len(singles) <= MAX_PENDING
-              or any(type(n) is not int or not 1 <= n <= len(batch) or not parse(batch[-n], standby=True)
-                     for n in singles) or len(set(singles)) != len(singles)):
-            raise Refused("单次补答与原群问题不符。")
-        self.sequence = len(self.rows)-len(batch)
-        for index, text in enumerate(batch):
-            offset = len(batch)-index
-            self.ingest(text, singles is None or offset in singles, recovered=offset)
+            check_history(self, sys.stdin.buffer, emit_event)
 
     def plain(self, row):
         S = self.A.StateType
@@ -253,28 +189,6 @@ class AskWatch(Watch):
         keys = row_keys(items, self.row_key)
         self.items = [item for item, key in zip(items, keys) if not key[1]]
         return tuple(key for key in keys if not key[1])
-
-    def backfill(self, current):
-        pages = Pages(self)
-        if self.visible(pages.rows) != current:
-            return None
-        extra = []
-        try:
-            while True:
-                first = pages.first
-                if not pages.older():
-                    return None
-                rows = pages.rows[:first-pages.first]
-                extra[:0] = [(key, row.get_name() or "", self.plain(row))
-                             for key, row in zip(row_keys(rows, self.row_key), rows) if not key[1]]
-                keys = tuple(k for k, _, _ in extra)
-                end = gap_boundary(self.rows, keys, current)
-                if end is not None:
-                    return extra[end:], max(0, end-len(extra))
-        except Refused:
-            return None
-        finally:
-            pages.restore()
 
     def recall_boundary(self, current):
         """A notice must replace exactly one row after a unique, unchanged prefix."""
@@ -345,7 +259,7 @@ class AskWatch(Watch):
                     return False
                 recovered = None
                 if not self.desktop.simulate and len(set(self.rows)) >= 2:
-                    recovered = self.backfill(current)
+                    recovered = backfill(self, current)
                     if self.visible(self.snapshot()) != current:
                         self.rebuilding = None
                         return False

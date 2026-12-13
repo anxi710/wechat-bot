@@ -1,10 +1,13 @@
+import io
 import unittest
 from unittest.mock import Mock, patch
 
 from cli_anything.wechat.core.ask import ChatWindow, supplement
 from cli_anything.wechat.core.intent import Candidates
+from cli_anything.wechat.core.protocol import send
 from cli_anything.wechat.core.request import Refused, now
-from cli_anything.wechat.utils.ask import AskWatch, emit_event, gap_boundary
+from cli_anything.wechat.utils.ask import AskWatch, emit_event
+from cli_anything.wechat.utils.recovery import check_history, gap_boundary, resume
 from cli_anything.wechat.utils.replies import Phase, ReplyQueue
 from cli_anything.wechat.utils.watch import row_keys
 
@@ -69,7 +72,7 @@ class BurstTests(unittest.TestCase):
                 self.first -= len(prefix)
                 self.rows = items(prefix)+self.rows[:-len(prefix)]
                 return True
-        with patch("cli_anything.wechat.utils.ask.Pages", return_value=Pages()):
+        with patch("cli_anything.wechat.utils.recovery.Pages", return_value=Pages()):
             self.assertTrue(w.refresh())
         Pages.restore.assert_called_once()
         self.assertTrue(w.refresh())
@@ -85,10 +88,32 @@ class BurstTests(unittest.TestCase):
         w.snapshot = Mock(return_value=items(["@hermes /chat", "/ask 历史问题"]))
         self.assertFalse(w.refresh())
         w.rebuilding = (w.rebuilding[0], now()-1)
-        w.backfill = Mock(return_value=None)
-        self.assertTrue(w.refresh())
+        with patch("cli_anything.wechat.utils.ask.backfill", return_value=None):
+            self.assertTrue(w.refresh())
         self.assertEqual(len(self.events("sync")), 1)
         self.assertFalse(self.events("chat") or w.tasks.rows or w.chat.until)
+
+    def test_standby_resume_requires_confirmed_offsets_after_restoring_the_view(self):
+        w = self.w
+        screen = ["早", "上", "好", "@hermes /ask 周几？"]
+        w.rows = keys(screen)
+        w.snapshot = Mock(side_effect=lambda: items(screen))
+        for approved in (False, True):
+            stream = io.BytesIO()
+            send(stream, history="done")
+            plan = dict(resume=screen[-1:], awake=False, connected=True)
+            if approved:
+                plan["singles"] = [1]
+            send(stream, **plan)
+            stream.seek(0)
+            if not approved:
+                with self.assertRaisesRegex(Refused, "无法确认补答范围"):
+                    check_history(w, stream, emit_event)
+                self.assertFalse(w.tasks.rows or self.events("resume"))
+            else:
+                check_history(w, stream, emit_event)
+        self.assertEqual([e["offset"] for e in self.events("resume")], [1])
+        self.assertFalse(w.chat.until)
 
     def test_fifty_messages_keep_every_line_and_skip_quoted_commands(self):
         w = self.w
@@ -106,7 +131,7 @@ class BurstTests(unittest.TestCase):
         gap = ["Image", "/ask 给你了", "/ask 是这几个人 @张三\u2005@李四\u2005", "/ask 掉线了？"]
         w.items = items(["旧甲", "旧乙"]+gap)
         w.rows = w.visible(w.items)
-        w.resume(gap, len(w.rows))
+        resume(w, gap, len(w.rows))
         self.assertEqual([item[1] for item in w.tasks.rows], [gap[1], gap[3]])
         self.assertTrue(w.source())
         self.assertEqual([e["offset"] for e in self.events("resume")], [3, 1])
@@ -114,21 +139,21 @@ class BurstTests(unittest.TestCase):
         self.assertEqual(supplement(w.tasks.additions[w.tasks.rows[0][-1]][0][1]), "是这几个人 张三 李四")
         self.assertEqual(w.sequence, len(w.items))
         with self.assertRaises(Refused):
-            w.resume(gap[:-1]+["/ask 被改过"], len(w.rows))
+            resume(w, gap[:-1]+["/ask 被改过"], len(w.rows))
 
     def test_standby_replay_skips_offline_chat_commands_and_unaccepted_question(self):
         w = self.w
         gap = ["@hermes /ask 第一问", "/ask 无效", "@hermes /ask 第二问", "@hermes /ask 未接收", "@hermes /chat"]
         w.items = items(["甲", "乙"] + gap)
         w.rows = w.visible(w.items)
-        w.resume(gap, len(w.rows), singles=[3,5])
+        resume(w, gap, len(w.rows), singles=[3,5])
         self.assertEqual([q[1] for q in w.tasks.rows], [gap[0],gap[2]])
         self.assertEqual([e["offset"] for e in self.events("resume")], [5,3])
         self.assertFalse(self.events("chat") or w.chat.until)
         self.assertTrue(w.source())
         for bad in ([0],[6],[True],[4],[1],[3,3]):
             with self.assertRaises(Refused):
-                w.resume(gap, len(w.rows), singles=bad)
+                resume(w, gap, len(w.rows), singles=bad)
 
     def test_additions_do_not_trigger_or_swallow_a_new_question(self):
         w = self.w

@@ -208,4 +208,4 @@ class HostRaceTests(unittest.TestCase):
         recovery = host.Recovery(None, "group")
         recovery.chat(True)
         for gap in (["帮我选一家"], [QUESTION, "/stop", "还有吗？"]):
-            self.assertEqual(recovery.batch(Mock(), gap, ["甲", "乙"] + gap, True), [])
+            self.assertEqual(recovery.plan(Mock(), gap, ["甲", "乙"] + gap, True)["resume"], [])

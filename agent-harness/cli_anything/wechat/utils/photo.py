@@ -3,7 +3,7 @@ import ctypes as c
 import re
 import subprocess
 import time
-from ..core.ask import ALBUM_LIMIT, MAX_PHOTOS, PHOTO_LIMIT, PHOTOS
+from ..core.protocol import ALBUM_LIMIT, MAX_PHOTOS, PHOTO_LIMIT, PHOTOS
 from ..core.request import Refused, now
 from . import wechat_backend as ui
 from .private_x11 import click_once, server_pid, target_point, window_info, x, xdisplay

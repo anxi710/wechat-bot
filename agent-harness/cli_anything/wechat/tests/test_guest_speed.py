@@ -4,7 +4,7 @@ from unittest.mock import Mock, patch
 from cli_anything.wechat.core.request import Refused
 from cli_anything.wechat.tests import test_recall
 from cli_anything.wechat.utils import ask
-from cli_anything.wechat.utils.ask import gap_boundary
+from cli_anything.wechat.utils.recovery import gap_boundary
 from cli_anything.wechat.utils.photo import album
 from cli_anything.wechat.utils.watch import overlap
 

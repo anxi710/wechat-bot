@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from cli_anything.wechat.core.ask import bridge, reconnect, Recovery, send
+from cli_anything.wechat.core.ask import bridge, send
+from cli_anything.wechat.core.recovery import Recovery, reconnect
 from cli_anything.wechat.core.group_log import GroupLog, continuation, group_tag, read_anchor
 from cli_anything.wechat.utils.ask import fingerprint
 from cli_anything.wechat.core.memory import DailyMemory, PERIOD, ZONE, batches, local_time, slot
@@ -157,15 +158,15 @@ class GroupMemoryTests(unittest.TestCase):
         gap = ["Image", "/ask 给你了", "/ask 是这几个人 @甲\u2005@乙", "/ask 掉线了？"]
         self.log.recover(gap, 0)
         recovery = Recovery(self.log.path.with_suffix(".session"), self.log.path.stem)
-        self.assertEqual(recovery.batch(self.mem, gap, gap, True), gap)
-        self.assertFalse(recovery.batch(self.mem, gap, gap, False))
-        self.assertFalse(recovery.batch(self.mem, gap+["/stop"], gap+["/stop"], True))
-        self.assertFalse(recovery.batch(self.mem, gap, gap[:-1], True))
+        self.assertFalse(recovery.plan(self.log, gap, gap, False)["resume"])
+        self.assertEqual(recovery.plan(self.log, gap, gap, True)["resume"], gap)
+        self.assertFalse(recovery.plan(self.log, gap+["/stop"], gap+["/stop"], True)["resume"])
+        self.assertFalse(recovery.plan(self.log, gap, gap[:-1], True)["resume"])
         recovery.chat(True)
-        self.assertEqual(Recovery(recovery.path, recovery.group).batch(self.mem, gap, gap, False), gap)
-        self.assertFalse(Recovery(recovery.path, "different").batch(self.mem, gap, gap, False))
-        with patch("cli_anything.wechat.core.ask.local_time",return_value=local_time()+timedelta(hours=1)):
-            self.assertFalse(Recovery(recovery.path, recovery.group).batch(self.mem, gap, gap, False))
+        self.assertEqual(Recovery(recovery.path, recovery.group).plan(self.log, gap, gap, False)["resume"], gap)
+        self.assertFalse(Recovery(recovery.path, "different").plan(self.log, gap, gap, False)["resume"])
+        with patch("cli_anything.wechat.core.recovery.local_time",return_value=local_time()+timedelta(hours=1)):
+            self.assertFalse(Recovery(recovery.path, recovery.group).plan(self.log, gap, gap, False)["resume"])
 
     def replay(self, events, baseline, awake=False):
         child = Mock(stdout=io.BytesIO(), stdin=io.BytesIO())

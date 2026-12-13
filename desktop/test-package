@@ -12,8 +12,8 @@ package = Path("agent-harness/cli_anything/wechat")
 modules = """
 __init__ __main__ wechat_cli
 core/__init__ core/ask core/claude core/codex core/draft core/group_log core/harness core/identity core/intent core/jobs core/mcp core/memory
-core/request core/voice core/web
-utils/__init__ utils/ask utils/dialog utils/photo utils/private_x11 utils/replies utils/watch utils/wechat_backend
+core/protocol core/recovery core/request core/voice core/web
+utils/__init__ utils/ask utils/dialog utils/photo utils/private_x11 utils/recovery utils/replies utils/watch utils/wechat_backend
 """
 files = [Path("wx-hermes"), Path("wx-ask"), Path("LICENSE")]
 files.extend(package / f"{module}.py" for module in modules.split())

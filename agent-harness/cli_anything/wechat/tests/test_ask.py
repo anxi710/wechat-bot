@@ -171,7 +171,7 @@ class AskTests(unittest.TestCase):
         for line in ("Quote x's message: ", "引用", "/stop", "/ask 试试", "随便换行"):
             self.assertIsNone(parse("/ask 刚才的\n"+line))
 
-    @patch("cli_anything.wechat.core.ask.MAX_LINE", 1024)
+    @patch("cli_anything.wechat.core.protocol.MAX_LINE", 1024)
     def test_pipe_bounds(self):
         for data in (b"", b"{}", b"null\n", b"[" + (b" " * 1024) + b"]\n"):
             with self.assertRaises(Refused):

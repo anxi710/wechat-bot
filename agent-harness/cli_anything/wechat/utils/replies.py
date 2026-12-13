@@ -2,7 +2,8 @@
 from collections import deque
 from enum import Enum, auto
 
-from ..core.ask import MAX_DETAILS, MAX_PENDING, MAX_PHOTOS, PHOTOS, parse, reply, supplement
+from ..core.jobs import MAX_PENDING
+from ..core.protocol import MAX_DETAILS, MAX_PHOTOS, PHOTOS, parse, reply, supplement
 from ..core.intent import can_follow
 from ..core.request import Refused
 from .photo import QUESTION
