@@ -1,12 +1,63 @@
-"""FIFO of desktop replies. The head owns the only active answer or cancellation."""
+"""A FIFO for questions and an independent slot for local help and status replies."""
 from collections import deque
 from enum import Enum, auto
+import secrets
 
 from ..core.jobs import MAX_PENDING
-from ..core.protocol import MAX_DETAILS, MAX_PHOTOS, PHOTOS, parse, reply, supplement
+from ..core.protocol import HELP, MAX_DETAILS, MAX_PHOTOS, PHOTOS, parse, reply, supplement
 from ..core.intent import can_follow
 from ..core.request import Refused
+from ..core.voice import HELP_TEXT, status_reply
 from .photo import QUESTION
+
+
+class ReportPhase(Enum):
+    IDLE = auto()
+    QUEUED = auto()
+    WRITING = auto()
+    CANCELLING = auto()
+
+
+class LocalReport:
+    def __init__(self):
+        self.row = None
+        self.phase = ReportPhase.IDLE
+
+    @property
+    def active(self):
+        return self.phase in (ReportPhase.WRITING, ReportPhase.CANCELLING)
+
+    @property
+    def cancelling(self):
+        return self.phase is ReportPhase.CANCELLING
+
+    def queue(self, position, text, instant):
+        if self.phase is ReportPhase.IDLE:
+            self.row = (position, text, instant, secrets.token_hex(16))
+            self.phase = ReportPhase.QUEUED
+
+    def begin(self):
+        self.phase = ReportPhase.WRITING
+
+    def cancel(self, *, position=None, clicked=False):
+        if not self.row or (position is not None and self.row[0] != position):
+            return
+        if not self.active:
+            self.finish()
+        elif not clicked:
+            # The editor still belongs to this report until its draft is cleared.
+            self.phase = ReportPhase.CANCELLING
+
+    def finish(self):
+        key = self.row[-1]
+        self.row = None
+        self.phase = ReportPhase.IDLE
+        return key
+
+    def render(self, tasks, until, connected):
+        if HELP.fullmatch(self.row[1]):
+            return HELP_TEXT
+        return reply(status_reply(until, tasks.waiting, bool(tasks.active), connected))
 
 
 class Phase(Enum):
@@ -40,6 +91,10 @@ class ReplyQueue:
     @property
     def full(self):
         return len(self.rows) >= MAX_PENDING
+
+    @property
+    def waiting(self):
+        return sum(bool(parse(row[1], natural=True)) for row in self.rows) - int(bool(self.active))
 
     def append(self, row, *, wake=False):
         self.rows.append(row)

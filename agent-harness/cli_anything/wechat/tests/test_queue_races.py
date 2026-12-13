@@ -1,6 +1,7 @@
 """Drive AskWatch through screen changes, host replies and simulated echoes."""
 from unittest.mock import call, patch
 
+from cli_anything.wechat.core.voice import HELP_TEXT
 from cli_anything.wechat.tests.test_recall import NOTICE, QUESTION, WatchCase, items
 from cli_anything.wechat.utils import ask
 
@@ -66,13 +67,13 @@ class QueueRaceTests(WatchCase):
         self.show(screen)
         self.w.advance()
         self.receive({"id": self.first, "answer": "去公园。"})
-        self.w.edit.set_text_contents.assert_called_once_with(ask.HELP_TEXT)
-        self.w.snapshot.return_value = items(screen + [ask.HELP_TEXT])
+        self.w.edit.set_text_contents.assert_called_once_with(HELP_TEXT)
+        self.w.snapshot.return_value = items(screen + [HELP_TEXT])
         self.w.advance()
         self.assertEqual(len(self.events("sent")), 1)
         self.assertNotEqual(self.ids("sent")[0], self.first)
         self.receive({"write": self.first})
-        self.assertEqual(self.w.edit.set_text_contents.call_args_list, [call(ask.HELP_TEXT), call("去公园。")])
+        self.assertEqual(self.w.edit.set_text_contents.call_args_list, [call(HELP_TEXT), call("去公园。")])
         self.assertEqual(self.ids("ask"), [self.first])
         self.assertFalse(self.events("cancel") or self.events("skip"))
 
@@ -87,4 +88,51 @@ class QueueRaceTests(WatchCase):
         self.assertEqual(self.ids("skip"), [second])
         self.assertEqual(self.ids("sent"), [self.first])
         self.assertFalse(self.events("cancel"))
+        self.w.desktop.click.assert_called_once_with(self.w)
+
+    def test_only_first_local_command_is_kept_until_its_echo(self):
+        screen = self.screen + ["@hermes /help", "@hermes /status"]
+        self.show(screen)
+        self.w.advance()
+        self.w.advance()
+        screen += ["@hermes /status", HELP_TEXT]
+        self.show(screen)
+        self.w.advance()
+        self.w.advance()
+        self.w.edit.set_text_contents.assert_called_once_with(HELP_TEXT)
+        self.assertEqual(len(self.events("sent")), 1)
+
+        self.show(screen + ["@hermes /status"])
+        self.w.advance()
+        self.assertIn("正在答题", self.w.edit.set_text_contents.call_args.args[0])
+        self.assertEqual(self.events("writing"), [{"event": "writing"}] * 2)
+        self.assertEqual(self.ids("ask"), [self.first])
+
+    def test_recalling_help_before_click_releases_the_ready_model_answer(self):
+        self.show(self.screen + ["@hermes /help"])
+        self.receive({"id": self.first, "answer": "去公园。"})
+        self.w.snapshot.return_value = items(self.screen + [NOTICE])
+        self.w.advance()
+        with patch.object(ask, "read", return_value={"write": self.first}):
+            self.w.advance()
+        self.assertEqual(self.w.edit.set_text_contents.call_args_list,
+                         [call(HELP_TEXT), call(""), call("去公园。")])
+        self.assertEqual(self.events("writing")[-1]["id"], self.first)
+        self.assertNotIn(self.first, self.ids("skip"))
+        self.assertFalse(self.events("cancel") or self.events("sent"))
+        self.w.desktop.click.assert_not_called()
+
+    def test_stop_after_help_click_keeps_the_echo_but_discards_the_held_answer(self):
+        screen = self.screen + ["@hermes /help"]
+        self.show(screen)
+        self.w.advance()
+        self.receive({"id": self.first, "answer": "过期答复"})
+        self.w.snapshot.return_value = items(screen + ["/stop", HELP_TEXT])
+        self.w.advance()
+        self.w.advance()
+        self.assertEqual(len(self.events("sent")), 1)
+        self.assertNotEqual(self.ids("sent")[0], self.first)
+        self.assertEqual(self.ids("cancel"), [self.first])
+        self.assertEqual(self.ids("skip"), [self.first])
+        self.w.edit.set_text_contents.assert_called_once_with(HELP_TEXT)
         self.w.desktop.click.assert_called_once_with(self.w)

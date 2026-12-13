@@ -8,7 +8,7 @@ from cli_anything.wechat.core.protocol import send
 from cli_anything.wechat.core.request import Refused, now
 from cli_anything.wechat.utils.ask import AskWatch, emit_event
 from cli_anything.wechat.utils.recovery import check_history, gap_boundary, resume
-from cli_anything.wechat.utils.replies import Phase, ReplyQueue
+from cli_anything.wechat.utils.replies import LocalReport, Phase, ReplyQueue
 from cli_anything.wechat.utils.watch import row_keys
 
 
@@ -29,8 +29,8 @@ class BurstTests(unittest.TestCase):
         w.desktop = Mock(simulate=False)
         w.tasks = ReplyQueue(emit_event)
         w.candidates = Candidates()
-        w.report = w.held = None
-        w.reporting = w.cancel_report = False
+        w.report = LocalReport()
+        w.held = None
         w.connected = True
         w.sequence = w.since_sync = 0
         w.fast_until = 0
@@ -226,17 +226,17 @@ class BurstTests(unittest.TestCase):
         for text in (first, "/help", "帮忙说说", "/ask 追问", second, "hermes 你好"):
             w.ingest(text, True)
         self.assertEqual([r[1] for r in w.tasks.rows], [first, second])
-        self.assertFalse(w.tasks.additions or w.candidates or w.chat.until or w.report or self.events("chat"))
+        self.assertFalse(w.tasks.additions or w.candidates or w.chat.until or w.report.row or self.events("chat"))
         w.ingest("@hermes /help", True)
-        self.assertEqual(w.report[1], "@hermes /help")
+        self.assertEqual(w.report.row[1], "@hermes /help")
         self.assertFalse(w.chat.until)
-        w.report = None
+        w.report.cancel()
         w.ingest("@hermes /chat", True)
         until = w.chat.until
         w.ingest("/help", True)
-        self.assertFalse(w.report or w.candidates)
+        self.assertFalse(w.report.row or w.candidates)
         w.ingest("@hermes /help", True)
-        self.assertEqual(w.report[1], "@hermes /help")
+        self.assertEqual(w.report.row[1], "@hermes /help")
         self.assertEqual(w.chat.until, until)
 
     def test_full_standby_queue_does_not_open_chat_on_one_side(self):

@@ -80,7 +80,7 @@ class IntentRaceTests(WatchCase):
         w.write = Mock()
         with patch.object(ask, "read", return_value={"write": key}):
             w.advance()
-        self.assertTrue(w.reporting)
+        self.assertTrue(w.report.active)
         self.assertEqual(w.tasks.answer, "旧答案")
         self.assertIn("正在答题", w.write.call_args.args[0])
         w.complete(True)
@@ -96,7 +96,8 @@ class IntentRaceTests(WatchCase):
         self.show(screen)
         if busy:
             w.tasks.begin()
-        w.reporting = w.wrote = True
+        w.report.begin()
+        w.wrote = True
         w.draft = "本轮还剩四分钟"
         w.stopped = w.invalid = False
         w.last, w.expires = now(), now()+8
@@ -109,7 +110,7 @@ class IntentRaceTests(WatchCase):
         w.snapshot.assert_called_with("本轮还剩四分钟")
         w.edit.set_text_contents.assert_called_once_with("")
         w.desktop.click.assert_not_called()
-        self.assertFalse(w.chat.until or w.reporting or w.tasks.cancelling or w.wrote)
+        self.assertFalse(w.chat.until or w.report.active or w.tasks.cancelling or w.wrote)
         self.assertEqual([entry[1] for entry in w.tasks.rows], ["/stop"])
 
     def test_stop_during_busy_status_preserves_model_cancellation(self):
@@ -122,7 +123,7 @@ class IntentRaceTests(WatchCase):
         w.advance()
         w.edit.set_text_contents.assert_called_once_with("")
         w.desktop.click.assert_not_called()
-        self.assertFalse(w.tasks.active or w.reporting or w.tasks.cancelling or self.events("writing"))
+        self.assertFalse(w.tasks.active or w.report.active or w.tasks.cancelling or self.events("writing"))
         self.assertEqual([entry[1] for entry in w.tasks.rows], ["/stop"])
 
     def test_recalling_status_does_not_cancel_an_independent_question(self):
@@ -131,7 +132,7 @@ class IntentRaceTests(WatchCase):
         w.snapshot.return_value = items(screen[:-1] + [NOTICE])
         w.advance()
         self.assertEqual(w.tasks.active, w.tasks.rows[0][-1])
-        self.assertFalse(w.reporting or w.tasks.cancelling or self.events("cancel"))
+        self.assertFalse(w.report.active or w.tasks.cancelling or self.events("cancel"))
         w.edit.set_text_contents.assert_called_once_with("")
         w.desktop.click.assert_not_called()
 
@@ -141,7 +142,7 @@ class IntentRaceTests(WatchCase):
         w.snapshot.return_value = items(screen[:2] + [NOTICE, screen[-1]])
         w.unchanged(w.draft)
         self.assertTrue(w.tasks.cancelling)
-        self.assertFalse(w.cancel_report)
+        self.assertFalse(w.report.cancelling)
         w.edit.set_text_contents.assert_not_called()
 
 
