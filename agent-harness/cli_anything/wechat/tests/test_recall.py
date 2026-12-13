@@ -104,6 +104,101 @@ class RecallTests(WatchCase):
         self.assertNotIn(key, w.tasks.additions)
         self.assertEqual([entry[1] for entry in w.tasks.rows], ["/ask 下周呢？"])
 
+    def redraw(self, screen):
+        w = self.w
+        w.snapshot.return_value = items(screen)
+        self.assertFalse(w.refresh())
+        with patch.object(ask, "now", return_value=now()+2):
+            self.assertTrue(w.refresh())
+
+    def test_withdrawn_detail_after_redraw_skips_the_question(self):
+        detail = "/ask 补充一下只看周六"
+        self.show(["甲", "乙", QUESTION, detail])
+        key = self.events("line")[0]["id"]
+        self.redraw(["丙", "丁", QUESTION, detail])
+        self.assertTrue(self.w.source())
+        self.show(["丙", "丁", QUESTION, NOTICE])
+        with patch.object(ask, "now", return_value=now()+2):
+            self.w.advance()
+        self.assertFalse(self.events("ask"))
+        self.assertEqual([e["id"] for e in self.events("skip")], [key])
+
+    def test_redraw_cannot_reuse_a_detail_at_a_different_distance(self):
+        detail = "/ask 补充一下只看周六"
+        self.show(["甲", "乙", QUESTION, detail])
+        self.redraw(["丙", "丁", QUESTION, NOTICE, detail])
+        with patch.object(ask, "now", return_value=now()+2):
+            self.w.advance()
+        self.assertFalse(self.events("ask"))
+        self.assertEqual(len(self.events("skip")), 1)
+
+    def test_redraw_keeps_both_attached_photos_in_the_album(self):
+        rows = ["/ask 对比这两张照片", "图片", "图片"]
+        self.show(["甲", "乙"] + rows)
+        key = self.events("line")[0]["id"]
+        self.redraw(["丙", "丁"] + rows)
+        with patch.object(ask, "now", return_value=now()+2), patch.object(ask, "album", return_value=[]) as album:
+            self.w.advance()
+        album.assert_called_once()
+        self.assertEqual([r.get_name() for r in album.call_args.args[1]], ["丙", "丁"] + rows)
+        self.assertEqual([e["id"] for e in self.events("ask")], [key])
+
+    def test_redraw_cannot_expand_an_album_with_an_unattached_photo(self):
+        question = "/ask 对比图片"
+        self.show(["甲", "乙", question, "普通文字", "图片"])
+        self.redraw(["丙", "丁", question, "图片", "图片"])
+        with patch.object(ask, "now", return_value=now()+2), patch.object(ask, "album", return_value=[]) as album:
+            self.w.advance()
+        album.assert_not_called()
+        self.assertFalse(self.events("ask"))
+        self.assertEqual(len(self.events("skip")), 1)
+
+    def test_duplicate_echo_after_redraw_cannot_confirm_send(self):
+        w = self.w
+        screen = ["甲", "乙", QUESTION]
+        self.show(screen)
+        w.tasks.begin()
+        w.tasks.ready("合成回复")
+        w.draft = w.tasks.answer
+        w.wrote = w.clicked = True
+        w.deadline = now()+2
+        w.edit.get_character_count.return_value = len(w.draft)
+        w.snapshot.return_value = items(screen + [w.draft])
+        w.advance()
+        w.edit.get_character_count.return_value = 0
+        w.snapshot.return_value = items(["丙", "丁", w.draft, w.draft])
+        w.advance()
+        self.assertFalse(self.events("sent"))
+        w.deadline = now()-1
+        with self.assertRaisesRegex(Refused, "回复没有回显"):
+            w.advance()
+        self.assertFalse(self.events("sent"))
+        w.desktop.marker.unlink.assert_not_called()
+
+    def test_revision_before_status_write_preserves_deadline_and_requeues(self):
+        w = self.w
+        screen = ["甲", "乙", QUESTION, "@hermes /status"]
+        detail = "/ask 补充一下只看周六"
+        self.show(screen)
+        key = w.tasks.begin()
+        w.tasks.ready("旧答案")
+        w.stopped = w.invalid = False
+        w.last, w.expires = now(), now()+100
+        w.snapshot.side_effect = [items(screen), items(screen + [detail])]
+        w.advance()
+        self.assertGreater(w.expires, now())
+        status = w.edit.set_text_contents.call_args.args[0]
+        self.assertIn("在线", status)
+        w.snapshot.side_effect = None
+        w.snapshot.return_value = items(screen + [detail, status])
+        w.clicked = True
+        w.edit.get_character_count.return_value = 0
+        w.advance()
+        self.assertIsNone(w.expires)
+        with patch.object(ask, "now", return_value=now()+2):
+            w.advance()
+        self.assertEqual([(e["id"], e["details"]) for e in self.events("ask")], [(key, [detail])])
+
     def test_verified_unsent_draft_is_cleared_without_clicking(self):
         w = self.w
         self.show(["甲", "乙", QUESTION])

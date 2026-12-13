@@ -103,9 +103,21 @@ class ReplyQueue:
             self.before_chat = {key for *_, key in self.rows}
 
     def rebase(self, visible, offset):
-        for slot, (_, text, received, key) in enumerate(self.rows):
-            if visible.count(text) == 1 and sum(row[1] == text for row in self.rows) == 1:
-                self.rows[slot] = (offset + visible.index(text) + 1, text, received, key)
+        for slot, (start, text, received, key) in enumerate(self.rows):
+            if visible.count(text) != 1 or sum(row[1] == text for row in self.rows) != 1:
+                continue
+            index = visible.index(text)
+            details = [(index + pos - start, t, at) for pos, t, at in self.additions.get(key, ())]
+            # Keep the old, invalid position unless the question and its details moved together.
+            if any(i >= len(visible) or visible[i] != detail for i, detail, _ in details):
+                continue
+            # Album selection walks backwards. A new neighbor must not join a known photo group.
+            photos = {i for i, t, _ in details if t in PHOTOS}
+            if any(visible[i-1] in PHOTOS and i-1 not in photos for i in photos):
+                continue
+            self.rows[slot] = (offset + index + 1, text, received, key)
+            if details:
+                self.additions[key] = [(offset + i + 1, t, at) for i, t, at in details]
 
     def begin(self):
         if not self.rows or self.phase is not Phase.IDLE:

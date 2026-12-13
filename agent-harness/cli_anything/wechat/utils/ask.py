@@ -321,7 +321,7 @@ class AskWatch(Watch):
         active = self.tasks.active
         if not self.tasks.attach(text, self.sequence, now(), relation, self.clicked or self.wrote):
             return False
-        if active and not self.tasks.active:
+        if active and not (self.tasks.active or self.report.active):
             self.expires = None
         if parse(text):
             self.chat.renew(now())
@@ -436,7 +436,7 @@ class AskWatch(Watch):
         if stable and self.chat.expired(now()):
             self.close_chat()
         if self.clicked:
-            if self.echo and self.edit.get_character_count() == 0:
+            if stable and self.echo and self.edit.get_character_count() == 0:
                 self.complete(True)
             elif now() >= self.deadline:
                 raise Refused("回复没有回显。")
