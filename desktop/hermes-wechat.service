@@ -1,0 +1,27 @@
+[Unit]
+Description=WeChat Bot group listener
+Wants=hermes-wechat-desktop.service
+After=hermes-wechat-desktop.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+NotifyAccess=all
+ExecStart=%h/.local/lib/hermes-wechat/wx-desk listen
+WorkingDirectory=%h/.local/lib/hermes-wechat
+UMask=0077
+Environment=WX_PERSIST=1
+Environment=PATH=/usr/bin:/bin
+Restart=always
+RestartSec=5s
+RestartSteps=5
+RestartMaxDelaySec=60s
+TimeoutStopSec=10s
+WatchdogSec=150s
+WatchdogSignal=SIGTERM
+StandardOutput=null
+StandardError=null
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

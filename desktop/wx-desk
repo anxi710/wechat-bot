@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+runtime=${XDG_RUNTIME_DIR:?请从登录的桌面会话运行}/hermes-wechat
+image=localhost/hermes-wechat-temporary:45
+fail() { printf '%s\n' "$1" >&2; exit 1; }
+action=${1:-open}
+config=$HOME/.config/hermes-wechat
+warn_ask() {
+    printf '%s\n' '群内任何人都能触发自动回复。待机仍记录群聊。群文字和关联照片可发给 OpenAI，公开检索词可发给 Exa。' \
+        'Codex 在宿主机使用你的登录和额度。工具限制失效时，本地文件可能被读取或泄露。只在成员知情同意的群启用。'
+}
+if [[ -f "$HOME/.config/systemd/user/hermes-wechat.service" ]]; then
+    base=$HOME/.local/lib/hermes-wechat
+    runtime=$XDG_RUNTIME_DIR/hermes-wechat-service
+    mkdir -p "$runtime"
+    source "$base/service.sh"
+elif [[ ${WX_PERSIST:-0} == 1 ]]; then
+    fail '常驻服务未安装。'
+else
+    base=$(dirname "$(readlink -f -- "${BASH_SOURCE[0]}")")
+    mkdir -p "$runtime"
+    export WX_BOT_NAME=${WX_BOT_NAME-hermes}
+    /usr/bin/python3 -IB "$base/../agent-harness/cli_anything/wechat/core/identity.py"
+fi
+id=""
+if [[ -s "$runtime/id" ]]; then
+    id=$(<"$runtime/id")
+    [[ "$id" =~ ^[a-f0-9]{64}$ ]] || fail '临时桌面标识无效。'
+    if ! podman container exists "$id"; then id=""; fi
+fi
+unit=hermes-wechat-ask.service
+running() { systemctl --user is-active --quiet "$unit"; }
+pause_ask() {
+    if running; then systemctl --user stop "$unit"; fi
+    if [[ -n "$id" ]]; then podman exec "$id" /bin/sh -c 'printf 0 > /tmp/xdg/ask.until'; fi
+    printf '%s\n' '监听和自动回复已暂停，保留微信登录。'
+}
+case "$action" in
+    start|open|status|diagnose|test-reply|ask|stop) ;;
+    pause) pause_ask; exit 0 ;;
+    -h|--help) printf '%s\n' 'wx-desk open | status | start | ask | pause | diagnose | test-reply | stop' "ask 监听原群，pause 暂停监听并保留登录，stop 删除临时会话。群内用 @$WX_BOT_NAME /ask <问题> 单问，@$WX_BOT_NAME /chat 连聊，/stop 结束，@$WX_BOT_NAME /help 看用法。"; exit 0 ;;
+    *) fail '请运行 wx-desk --help 查看用法。' ;;
+esac
+if [[ "$action" == start ]]; then
+    [[ -z "$id" ]] || fail '桌面已在运行。请使用 wx-desk open。'
+    podman image exists "$image" || fail '本机尚未准备镜像，请先按 README.md 构建。'
+    if [[ ${WX_PERSIST:-0} == 1 ]]; then
+        run=$runtime
+        prepare_volume
+    else
+        command -v vncviewer >/dev/null || [[ -x "$runtime/viewer/usr/bin/vncviewer" ]] || fail '请先运行 prepare.sh 准备查看器。'
+        run=$(mktemp -d "$XDG_RUNTIME_DIR/hermes-wechat-desk.XXXXXXXX")
+    fi
+    mkdir -p "$run/bridge" "$run/stage"
+    cp "$base"/session/*.sh "$run/stage/"
+    if [[ ${WX_PERSIST:-0} == 1 ]] && bound; then
+        install -m600 "$runtime/ask.anchor" "$runtime/ask.sidebar" "$run/stage/"
+    fi
+    archive="$base/wechat-hermes-cli-watch.tar.gz"
+    [[ -s "$archive" ]] || fail '缺少 CLI 包，请在源码目录运行 desktop/build-cli.sh 或重新安装服务。'
+    tar -xzf "$archive" --no-same-owner -C "$run/stage"
+    flags=(--env "WX_BOT_NAME=$WX_BOT_NAME" --rm --pull=never --network=pasta \
+        --userns=keep-id --user="$(id -u):$(id -g)" --cap-drop=all --security-opt=no-new-privileges \
+        --http-proxy=false --read-only --init --pids-limit=768 --shm-size=384m \
+        --tmpfs /tmp:rw,mode=1777,nosuid,nodev,size=768m \
+        --env HOME=/home/helper --env XAUTHORITY=/tmp/xdg/Xauthority --env XDG_RUNTIME_DIR=/tmp/xdg \
+        --volume "$run/stage:/session:ro,Z" --volume "$run/bridge:/bridge:rw,Z")
+    if [[ ${WX_PERSIST:-0} == 1 ]]; then
+        exec podman run "${flags[@]}" --name "$name" --cidfile "$runtime/id" --label "$label" \
+            --env WX_PERSIST=1 --ulimit core=0:0 --volume "$volume:/home/helper:U,Z,nocopy" \
+            "$image" /bin/sh /session/start.sh
+    fi
+    # The viewer can exit without systemd killing Podman's monitor.
+    id=$(systemd-run --user --quiet --scope --unit="hermes-wx-${run##*.}" \
+        podman run --detach --name hermes-wechat-temporary "${flags[@]}" \
+        --tmpfs /home:rw,mode=1777,nosuid,nodev,size=1536m \
+        "$image" /bin/sh /session/start.sh)
+    printf '%s\n' "$id" > "$runtime/id"
+    : > "$runtime/ask.error"
+    for i in {1..100}; do [[ -S "$run/bridge/desktop.sock" ]] && break; sleep 0.1; done
+    action=open
+fi
+[[ -n "$id" ]] || fail '当前没有临时微信桌面。需要新登录时运行 wx-desk start。'
+socket=$(podman inspect --format '{{range .Mounts}}{{if eq .Destination "/bridge"}}{{.Source}}{{end}}{{end}}' "$id")/desktop.sock
+[[ ( "$socket" == "$XDG_RUNTIME_DIR"/hermes-wechat-desk.*/bridge/desktop.sock || "$socket" == "$runtime/bridge/desktop.sock" ) && -S "$socket" && -O "$socket" ]] || fail '私有桌面连接不可用。'
+case "$action" in
+    status)
+        podman inspect --format '临时桌面 {{.Name}} · {{.State.Status}}' "$id"
+        if running; then
+            printf '监听已开 · '
+            cat "$runtime/ask.status"
+        else
+            printf '%s\n' '自动回复未运行。'
+            if [[ -f "$runtime/ask.error" ]]; then cat "$runtime/ask.error"; fi
+        fi
+        printf '%s\n' '关闭查看窗口不退出账号。停止容器会删除临时登录和容器内的数据。'
+        ;;
+    ask)
+        if running; then printf '%s\n' '原群监听已开启。'; cat "$runtime/ask.status"; exit 0; fi
+        stage=$(podman inspect --format '{{range .Mounts}}{{if and (eq .Destination "/session") (not .RW)}}{{.Source}}{{end}}{{end}}' "$id")
+        [[ "$stage" == "${socket%/bridge/desktop.sock}/stage" && -O "$stage" && -f "$stage/wechat-hermes-cli/wx-ask" ]] || fail '私有目录或监听器不可用。'
+        warn_ask
+        : > "$runtime/ask.error"
+        if ! systemd-run --user --quiet --collect --unit="$unit" --setenv="WX_BOT_NAME=$WX_BOT_NAME" --property=Type=notify \
+            --property=TimeoutStartSec=25s --property=TimeoutStopSec=5s --property=Restart=no \
+            --property=StandardOutput=null --property=StandardError=null \
+            /usr/bin/python3 -IB "$stage/wechat-hermes-cli/wx-ask" host "$id"; then
+            [[ ! -s "$runtime/ask.error" ]] || cat "$runtime/ask.error" >&2
+            fail '自动回复未能启动。请检查原群以及输入框。'
+        fi
+        printf '%s\n' "监听就绪。@$WX_BOT_NAME /ask 单问，@$WX_BOT_NAME /chat 连聊，/stop 结束对话。wx-desk status 查看状态，wx-desk pause 暂停监听。"
+        ;;
+    stop)
+        [[ -t 0 && -t 1 ]] || fail '请从本机终端操作。'
+        printf '%s\n' '停止后会删除容器中的临时登录、聊天缓存和文件。请先保存所需文件。'
+        read -r -p '输入 STOP 确认，直接按回车取消。' answer
+        [[ "$answer" == STOP ]] || exit 0
+        if running; then pause_ask; fi
+        podman stop "$id" >/dev/null
+        printf '%s\n' '临时微信桌面已停止。'
+        ;;
+    open)
+        if podman exec "$id" test -f /tmp/xdg/desktop.standby && ! podman exec "$id" pgrep -x wechat >/dev/null; then
+            podman exec "$id" /bin/sh -c 'xrandr --output VNC-0 --mode 1600x1050'
+            podman exec -d "$id" /bin/sh -ec 'export DBUS_SESSION_BUS_ADDRESS="$(cat /tmp/xdg/session.bus)" QT_SCALE_FACTOR=1.5; cd /opt/wechat; exec /opt/wechat/wechat >/tmp/client.log 2>&1'
+        fi
+        viewer=$(command -v vncviewer || true)
+        if [[ -z "$viewer" ]]; then
+            viewer="${viewerroot:-$runtime}/viewer/usr/bin/vncviewer"
+            [[ -x "$viewer" ]] || fail '未找到 TigerVNC 查看器，请先按 README.md 准备。'
+            export LD_LIBRARY_PATH="${viewerroot:-$runtime}/viewer/usr/lib64"
+        fi
+        export XDG_CONFIG_HOME="$runtime/viewerconf" XDG_STATE_HOME="$runtime/viewerstate" XDG_CACHE_HOME="$runtime/viewercache"
+        exec "$viewer" -SecurityTypes=None -AcceptClipboard=0 -SendClipboard=0 -SendPrimary=0 -SetPrimary=0 \
+            -RemoteResize=0 -ReconnectOnError=0 -Shared=1 "$socket"
+        ;;
+    diagnose|test-reply)
+        if running; then fail '请先运行 wx-desk pause。'; fi
+        [[ -t 0 && -t 1 ]] || fail '请在本机私有终端内操作。'
+        exec podman exec -it --env "WX_BOT_NAME=$WX_BOT_NAME" "$id" /bin/sh /session/cli.sh "$action"
+        ;;
+esac

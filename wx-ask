@@ -1,0 +1,22 @@
+#!/usr/bin/python3 -IB
+"""Internal entry for wx-desk. No user prompt or chat data on the command line."""
+from pathlib import Path
+import os
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "agent-harness"))
+os.umask(0o077)
+if sys.argv[1:] == ["guest"]:
+    from cli_anything.wechat.utils.ask import guest
+    sys.exit(guest())
+if sys.argv[1:] == ["probe"] and os.getenv("WX_PERSIST") == "1":
+    from cli_anything.wechat.utils.ask import probe
+    sys.exit(probe())
+if sys.argv[1:] == ["bind"] and os.getenv("WX_PERSIST") == "1":
+    from cli_anything.wechat.utils.ask import bind
+    sys.exit(bind())
+if len(sys.argv) == 3 and sys.argv[1] == "host":
+    from cli_anything.wechat.core.ask import host
+    host(sys.argv[2])
+    sys.exit(0)
+sys.exit("请使用 wx-desk ask。")

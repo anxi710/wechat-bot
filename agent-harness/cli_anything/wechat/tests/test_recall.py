@@ -1,0 +1,159 @@
+import unittest
+from unittest.mock import Mock, patch
+
+from cli_anything.wechat.core.request import Refused, now
+from cli_anything.wechat.tests.test_burst import items, keys
+from cli_anything.wechat.utils import ask
+
+
+NOTICE = "张三 撤回了一条消息"
+QUESTION = "/ask 周末去哪？"
+
+
+class WatchCase(unittest.TestCase):
+    def setUp(self):
+        desktop = Mock(simulate=True)
+        with patch.object(ask, "bound_title"), patch.object(ask.Watch, "__init__", return_value=None):
+            w = self.w = ask.AskWatch(desktop, None)
+        w.desktop, w.row_key = desktop, b"test"
+        w.timer, w.edit, w.snapshot = Mock(), Mock(), Mock()
+        w.inserts, w.wrote, w.clicked = [], False, False
+        w.plain = lambda row: True
+        w.rows = keys(["甲", "乙"])
+        w.chat.accept("@hermes /chat", now())
+        self.pipe = self.enterContext(patch.object(ask, "send"))
+        self.enterContext(patch.object(ask.select, "select", return_value=([], [], [])))
+
+    def events(self, name):
+        return [c.kwargs for c in self.pipe.call_args_list if c.kwargs["event"] == name]
+
+    def show(self, texts):
+        self.w.snapshot.return_value = items(texts)
+        self.assertTrue(self.w.refresh())
+
+
+class RecallTests(WatchCase):
+    def test_recall_and_resend_in_one_poll_after_top_trim(self):
+        w = self.w
+        previous = ["/ask 旧问题", "@hermes /chat"] + [f"旧消息{i}" for i in range(13)]
+        w.rows = keys(previous + ["周末去哪？"])
+        latest = previous[1:] + ["12:34", NOTICE, QUESTION]
+        self.show(latest)
+        self.show(latest)
+        self.assertEqual([e["text"] for e in self.events("line")], [NOTICE, QUESTION])
+        self.assertIsNone(self.events("line")[0]["id"])
+        self.assertEqual([entry[1] for entry in w.queue], [QUESTION])
+        self.assertTrue(w.source())
+        self.assertEqual(w.sequence, 1)
+        self.assertFalse(self.events("sync") or self.events("chat"))
+
+    def test_recall_discards_pending_classification_before_later_resend(self):
+        w = self.w
+        self.show(["甲", "乙", "周末去哪？"])
+        w.routing = (list(w.candidates), None)
+        w.candidates.clear()
+        self.show(["甲", "乙", NOTICE])
+        self.assertFalse(w.routing or w.candidates or w.queue)
+        self.assertEqual(len(self.events("discard")), 1)
+        self.show(["甲", "乙", NOTICE, QUESTION])
+        self.assertEqual([entry[1] for entry in w.queue], [QUESTION])
+
+    def test_recalled_queued_question_does_not_replay_following_command(self):
+        w = self.w
+        self.show(["甲", "乙", QUESTION, "/ask 保留"])
+        removed, kept = w.queue
+        self.show(["甲", "乙", NOTICE, "/ask 保留", "/ask 新问题"])
+        self.assertEqual([e["id"] for e in self.events("skip")], [removed[-1]])
+        self.assertEqual(w.queue[0], kept)
+        self.assertTrue(w.source())
+        self.assertEqual([entry[1] for entry in w.queue], ["/ask 保留", "/ask 新问题"])
+
+    def test_cancellation_drains_the_old_answer_and_keeps_new_question(self):
+        w = self.w
+        self.show(["甲", "乙", QUESTION])
+        w.active = key = w.queue[0][-1]
+        self.show(["甲", "乙", NOTICE, "/ask 新问题"])
+        self.assertEqual([e["id"] for e in self.events("cancel")], [key])
+        w.held = {"id": key, "answer": "已作废"}
+        w.advance()
+        self.assertEqual([e["id"] for e in self.events("skip")], [key])
+        self.assertEqual([entry[1] for entry in w.queue], ["/ask 新问题"])
+        self.assertFalse(w.active or w.cancelling or self.events("writing"))
+        w.desktop.click.assert_not_called()
+
+    def test_ready_answer_is_skipped_without_waiting_for_another_model_result(self):
+        w = self.w
+        self.show(["甲", "乙", QUESTION])
+        w.active = key = w.queue[0][-1]
+        w.answer = "已作废"
+        w.snapshot.return_value = items(["甲", "乙", NOTICE])
+        w.advance()
+        self.assertEqual([e["id"] for e in self.events("skip")], [key])
+        self.assertFalse(w.queue or w.active or self.events("writing"))
+        w.edit.set_text_contents.assert_not_called()
+        w.desktop.click.assert_not_called()
+
+    def test_withdrawn_detail_cannot_be_used_in_an_answer(self):
+        w = self.w
+        self.show(["甲", "乙", QUESTION, "/ask 补充一下只看周六"])
+        key = w.queue[0][-1]
+        self.assertIn(key, w.additions)
+        self.show(["甲", "乙", QUESTION, NOTICE, "/ask 下周呢？"])
+        self.assertEqual([e["id"] for e in self.events("skip")], [key])
+        self.assertNotIn(key, w.additions)
+        self.assertEqual([entry[1] for entry in w.queue], ["/ask 下周呢？"])
+
+    def test_verified_unsent_draft_is_cleared_without_clicking(self):
+        w = self.w
+        self.show(["甲", "乙", QUESTION])
+        w.active = w.queue[0][-1]
+        w.wrote = True
+        w.draft = w.answer = "已作废"
+        w.snapshot.return_value = items(["甲", "乙", NOTICE])
+        w.advance()
+        w.snapshot.assert_called_with("已作废")
+        w.edit.set_text_contents.assert_called_once_with("")
+        w.desktop.click.assert_not_called()
+        self.assertFalse(w.queue or self.events("sent"))
+
+    def test_typed_notice_appended_after_question_does_not_cancel(self):
+        w = self.w
+        self.show(["甲", "乙", QUESTION])
+        original = w.queue[0]
+        self.show(["甲", "乙", QUESTION, NOTICE])
+        self.assertEqual(list(w.queue), [original])
+        self.assertTrue(w.source())
+        self.assertFalse(self.events("skip") or self.events("cancel") or w.candidates)
+
+    def test_uncertain_replacement_never_replays(self):
+        w = self.w
+        for old, new in [
+            (["甲", "旧"], ["甲", NOTICE]),
+            (["甲", "甲", "旧"], ["甲", "甲", NOTICE]),
+            (["甲", "乙", "旧", "甲", "乙", "前"], ["甲", "乙", NOTICE]),
+            (["甲", "/ask 旧题", "旧", "甲", "/ask 旧题"], ["甲", "/ask 旧题", NOTICE, "甲", "/ask 旧题"]),
+            (["甲", "/ask 旧题", "甲", "/ask 旧题", NOTICE], ["甲", "/ask 旧题", NOTICE, "/ask 旧题", NOTICE]),
+            (["甲", "乙", "旧"], ["甲", "乙", NOTICE, "甲", "乙"]),
+            (["甲", "乙", "旧"], ["甲", "乙", NOTICE, "旧"]),
+            (["甲", "乙", "旧", "后"], ["甲", "乙", NOTICE, "改"]),
+            (["甲", "乙", "旧"], ["甲", "乙", "/ask " + NOTICE]),
+            (["甲", "乙", "旧"], ["甲", "乙", "普通改动"]),
+        ]:
+            with self.subTest(new=new):
+                w.rows = keys(old)
+                w.snapshot.return_value = items(new + [QUESTION])
+                self.assertFalse(w.refresh())
+                w.rebuilding = (w.rebuilding[0], now()-1)
+                self.assertTrue(w.refresh())
+                self.assertFalse(w.queue or self.events("line"))
+
+    def test_group_or_rows_changing_during_recheck_cannot_authorize_a_write(self):
+        w = self.w
+        self.show(["甲", "乙", QUESTION])
+        w.snapshot.side_effect = [items(["甲", "乙", NOTICE]), items(["甲", "乙", "变动"]),
+                                  items(["甲", "乙", NOTICE]), Refused("已切群")]
+        self.assertFalse(w.refresh())
+        with self.assertRaises(Refused):
+            w.refresh()
+        self.assertFalse(self.events("skip") or self.events("cancel") or self.events("sync"))
+        w.desktop.click.assert_not_called()

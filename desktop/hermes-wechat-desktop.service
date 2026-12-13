@@ -1,0 +1,21 @@
+[Unit]
+Description=WeChat Bot private desktop
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=%h/.local/lib/hermes-wechat/wx-desk desktop
+ExecStop=-/usr/bin/podman stop --ignore --time 12 --cidfile=%t/hermes-wechat-service/id
+WorkingDirectory=%h/.local/lib/hermes-wechat
+RuntimeDirectory=hermes-wechat-service/stage
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=WX_PERSIST=1
+Environment=PATH=/usr/bin:/bin
+Restart=always
+RestartSec=8s
+RestartSteps=5
+RestartMaxDelaySec=2min
+TimeoutStopSec=30s
+KillMode=mixed
+LimitCORE=0

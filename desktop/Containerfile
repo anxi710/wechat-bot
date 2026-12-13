@@ -1,0 +1,15 @@
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y --setopt=install_weak_deps=False --setopt=max_parallel_downloads=12 --setopt=keepcache=False install \
+    tigervnc-x11-server tigervnc-server-common openbox xorg-x11-xauth xkbcomp xdotool xprop xwininfo xclip xrandr \
+    dbus-daemon dbus-tools at-spi2-core python3 python3-gobject python3-dbus python3-click \
+    fontconfig google-noto-sans-sc-fonts dejavu-sans-fonts libatomic alsa-lib pulseaudio-libs \
+    libXScrnSaver libXcomposite libXcursor libXdamage libXext libXfixes libXi libXrandr libXrender libXtst \
+    libxkbcommon-x11 xcb-util-cursor xcb-util-image xcb-util-keysyms xcb-util-renderutil xcb-util-wm \
+    libglvnd-glx mesa-dri-drivers mesa-libEGL nss gtk3 systemd-libs tzdata && dnf clean all
+COPY . /opt/wechat/
+RUN test -x /opt/wechat/wechat && command -v Xvnc && command -v dbus-run-session && command -v xclip && command -v xrandr
+ENV HOME=/home/helper XDG_RUNTIME_DIR=/tmp/xdg XDG_CONFIG_HOME=/home/helper/.config XDG_CACHE_HOME=/home/helper/.cache XDG_DATA_HOME=/home/helper/.local/share
+ENV XDG_SESSION_TYPE=x11 QT_QPA_PLATFORM=xcb QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 LIBGL_ALWAYS_SOFTWARE=1 TZ=Asia/Shanghai LANG=C.UTF-8 DISPLAY=:9
+RUN dnf -y --setopt=install_weak_deps=False --setopt=max_parallel_downloads=12 install gobject-introspection python3-pyqt6-base procps-ng \
+    && dnf clean all && ln -s /opt/wechat/wechat /usr/bin/wechat \
+    && python3 -IB -c 'from PyQt6.QtCore import QCoreApplication; import dbus,click,gi; gi.require_version("Atspi","2.0"); from gi.repository import Atspi'

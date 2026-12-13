@@ -1,0 +1,230 @@
+#!/usr/bin/python3 -IB
+"""Exercise a clean install and the installed commands without a user bus or a client."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import termios
+import time
+
+repo = Path(__file__).resolve().parents[1]
+os.environ.clear()
+sys.path.insert(0, str(repo / "agent-harness"))
+from cli_anything.wechat.core.group_log import group_tag
+from cli_anything.wechat.utils.ask import fingerprint, sidebar_name
+
+cid = "a" * 64
+title = "合成 群聊 (12)"
+process = dict(pid=71)
+binding = fingerprint(None, title, process)
+sidebar = fingerprint(None, sidebar_name(title), process)
+pin = dict(process, container=cid, tag=group_tag(cid, binding))
+reply = dict(process, binding=binding, sidebar=sidebar)
+
+with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as display:
+    home = Path(tmp)
+    source = home / "clean source"
+    install = source / "desktop/install-service.sh"
+    app = home / ".local/lib/hermes-wechat"
+    config = home / ".config/hermes-wechat"
+    runtime = home / "hermes-wechat-service"
+    stage = runtime / "stage"
+    commands = home / ".local/bin"
+    desk = commands / "wx-desk"
+    calls = home / "calls"
+    paused = config / "paused"
+    nickname = config / "bot-name"
+    listener = home / "hermes-wechat.service"
+    desktop = home / "hermes-wechat-desktop.service"
+    for pattern in ("LICENSE", "wx-ask", "wx-hermes", "agent-harness/cli_anything/wechat/*.py",
+                    "agent-harness/cli_anything/wechat/core/*.py", "agent-harness/cli_anything/wechat/utils/*.py",
+                    "desktop/*.sh", "desktop/*.py", "desktop/session/*.sh", "desktop/wx-desk", "desktop/hermes-wechat*"):
+        for path in repo.glob(pattern):
+            dest = source / path.relative_to(repo)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(path, dest)
+
+    # No inherited PATH, user bus, credentials or display. Unknown commands cannot fall back to host tools.
+    commands.mkdir(parents=True)
+    env = dict(PATH=str(commands), HOME=tmp, XDG_RUNTIME_DIR=tmp, TMPDIR=tmp, LANG="C.UTF-8")
+    for cmd in "bash sh cat chmod cmp cp dirname grep id install ln mkdir mktemp mv readlink timeout touch unlink".split():
+        (commands / cmd).symlink_to("/usr/bin/" + cmd)
+    for name, body in {
+        "systemctl": """case "$2" in
+            is-active)
+                if [ -e "$HOME/no-bus" ]; then exit 1; fi
+                for unit in "$@"; do
+                    if [ -f "$HOME/$unit" ]; then
+                        [ "$3" = --quiet ] || echo active
+                        exit 0
+                    fi
+                done
+                [ "$3" = --quiet ] || echo inactive
+                exit 3 ;;
+            is-enabled) echo disabled; exit 1 ;;
+            start|stop)
+                action=$2; shift 2
+                for unit in "$@"; do
+                    case "$unit" in hermes-wechat*.service) ;; *) exit 81 ;; esac
+                    if [ "$action" = start ]; then touch "$HOME/$unit"
+                    elif test -f "$HOME/$unit"; then unlink "$HOME/$unit"; fi
+                done ;;
+            daemon-reload) ;;
+            *) exit 82 ;;
+        esac""",
+        "podman": f"""case "$*" in
+            info\\ *) echo true ;;
+            'image exists localhost/hermes-wechat-temporary:45') ;;
+            'container exists '*) exit 1 ;;
+            inspect\\ *) echo 'hermes-wechat-assistant true private-v1 hermes-wechat-account' ;;
+            'exec -i {cid} /bin/sh /session/cli.sh bind')
+                IFS= read -r line
+                test "$line" = '{title}'
+                echo "$BIND_REPLY" ;;
+            'exec {cid} /bin/sh -c printf 0 > /tmp/xdg/ask.until') ;;
+            *) exit 83 ;;
+        esac""",
+        "systemd-analyze": 'test "$2" = verify',
+        "desktop-file-install": "exit 0",
+        "vncviewer": "exit 84",
+        "codex": "exit 85",
+    }.items():
+        stub = commands / name
+        stub.write_text(f'#!/bin/sh\nset -eu\necho "{name} $*" >> "$HOME/calls"\n{body}\n')
+        stub.chmod(0o700)
+
+    def run(*args, ok=True):
+        proc = subprocess.run(args, env=env, cwd=home, start_new_session=True, stdin=subprocess.DEVNULL,
+                              timeout=8, capture_output=True, text=True)
+        assert (proc.returncode == 0) == ok, (args, proc.returncode, proc.stdout, proc.stderr)
+        assert title not in proc.stdout + proc.stderr
+        return proc.stdout
+
+    def bind(answer="BIND", response=reply, *, rejected=False):
+        def attach():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        master, slave = pty.openpty()
+        child = subprocess.Popen([desk, "bind"], env=env | dict(BIND_REPLY=json.dumps(response)),
+                                 cwd=home, stdin=slave, stdout=slave, stderr=slave, preexec_fn=attach)
+        try:
+            output = b""
+            sent = False
+            deadline = time.monotonic() + 6
+            while child.poll() is None or select.select([master], [], [], 0)[0]:
+                assert time.monotonic() < deadline, output
+                if select.select([master], [], [], .02)[0]:
+                    output += os.read(master, 8192)
+                if not sent and not termios.tcgetattr(slave)[3] & termios.ECHO:
+                    os.write(master, (title + "\n").encode())
+                    sent = True
+                if sent and answer is not None and b"BIND" in output:
+                    for warning in ("Codex", "本地文件", "OpenAI", "Exa", "自动回复"):
+                        assert warning.encode() in output, output
+                    os.write(master, (answer + "\n").encode())
+                    answer = None
+            assert title.encode() not in output, output
+            if rejected:
+                assert not sent and child.returncode != 0, output
+            else:
+                assert sent and answer is None, output
+            return child.returncode
+        finally:
+            child.kill()
+            child.wait()
+            os.close(master)
+            os.close(slave)
+
+    no_bus = home / "no-bus"
+    no_bus.touch()
+    run(install, ok=False)
+    assert not app.exists()
+    no_bus.unlink()
+    run(install)
+    assert desk.samefile(app / "wx-desk") and paused.is_file()
+    assert not listener.exists() and not desktop.exists()
+    assert "systemctl --user enable" not in calls.read_text()
+    assert run(desk, "name").strip() == "hermes"
+    no_bus.touch()
+    run(desk, "name", "不应生效", ok=False)
+    assert not nickname.exists()
+    no_bus.unlink()
+    run(desk, "name", "小助理")
+    for invalid in ("所有人", "全体成员", "EVERYONE", "bad name"):
+        run(desk, "name", invalid, ok=False)
+    assert nickname.read_text().strip() == run(desk, "name").strip() == "小助理"
+    run(desk, "ask", ok=False)
+    bind(rejected=True)
+    run(desk, "start")
+    assert paused.is_file() and not listener.exists() and desktop.is_file()
+    assert "小助理" in run(desk, "status")
+
+    # Reproduce the read-only container mount using exactly the installed bundle.
+    stage.mkdir(parents=True)
+    with tarfile.open(app / "wechat-hermes-cli-watch.tar.gz") as archive:
+        archive.extractall(stage, filter="data")
+    (runtime / "bridge").mkdir()
+    display.bind(str(runtime / "bridge/desktop.sock"))
+    (runtime / "id").write_text(cid)
+    with (source / "desktop/service.sh").open("a") as file:
+        file.write("\n# New release\n")
+    run(install, ok=False)
+    assert b"New release" not in (app / "service.sh").read_bytes()
+    listener.touch()
+    run(desk, "name", "另一个", ok=False)
+    bind(rejected=True)
+    listener.unlink()
+    assert bind(answer="") == 0
+    assert "/session/cli.sh bind" not in calls.read_text()
+    assert bind(response=reply | dict(binding="0"*64)) != 0
+    assert bind(response=reply | dict(sidebar="0"*64)) != 0
+    for root in (config, runtime, stage):
+        assert not (root / "ask.anchor").exists() and not (root / "ask.sidebar").exists()
+    # An interruption after writing the sidebar must not authorize a different target.
+    (config / "ask.sidebar").write_text("0"*64)
+    assert bind() != 0
+    assert not (config / "ask.anchor").exists() and paused.is_file()
+    (config / "ask.sidebar").write_text(sidebar)
+    assert bind() == 0
+    assert paused.is_file() and not listener.exists()
+    for root in (config, runtime, stage):
+        assert json.loads((root / "ask.anchor").read_bytes()) == pin
+        assert (root / "ask.sidebar").read_text() == sidebar
+        for name in ("ask.anchor", "ask.sidebar"):
+            assert not (root / name).stat().st_mode & 0o077
+    bind(rejected=True)
+    for path in (stage / "ask.anchor", runtime / "ask.sidebar"):
+        original = path.read_bytes()
+        path.write_bytes(b"wrong")
+        run(desk, "ask", ok=False)
+        assert paused.is_file() and not listener.exists()
+        path.write_bytes(original)
+    notice = run(desk, "ask")
+    for warning in ("Codex", "本地文件", "群聊", "OpenAI", "Exa", "自动回复"):
+        assert warning in notice, notice
+    assert listener.is_file() and not paused.exists()
+    run(desk, "name", "另一个", ok=False)
+    assert nickname.read_text().strip() == "小助理"
+    desktop.unlink()
+    run(install, ok=False)
+    assert b"New release" not in (app / "service.sh").read_bytes()
+    run(desk, "pause")
+    assert paused.is_file() and not listener.exists()
+    run(desk, "stop")
+    run(install)
+    assert b"New release" in (app / "service.sh").read_bytes()
+    assert paused.is_file() and json.loads((config / "ask.anchor").read_bytes()) == pin
+    assert nickname.read_text().strip() == "小助理"
+    assert title not in calls.read_text()
+    assert all(title.encode() not in path.read_bytes() for path in config.iterdir() if path.is_file())
+    assert not any(line.startswith(("codex ", "vncviewer ")) for line in calls.read_text().splitlines())
+print("Clean install, private binding, nickname, opt-in and upgrade guards OK")

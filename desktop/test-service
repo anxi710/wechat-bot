@@ -1,0 +1,97 @@
+#!/usr/bin/python3 -IB
+"""Exercise local control paths without a desktop, user bus, client or network."""
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+
+base = Path(__file__).resolve().parent
+for name in ("wx-desk", "install-service.sh", "prepare.sh", "service.sh"):
+    subprocess.run(["bash", "-n", base/name], check=True)
+for script in (base/"session").glob("*.sh"):
+    subprocess.run(["sh", "-n", script], check=True)
+if shutil.which("desktop-file-validate"):
+    subprocess.run(["desktop-file-validate", base/"hermes-wechat.desktop"], check=True)
+
+with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as display:
+    home = Path(tmp)
+    runtime = home/"hermes-wechat-service"
+    app = home/".local/lib/hermes-wechat"
+    config = home/".config/hermes-wechat"
+    units = home/".config/systemd/user"
+    guest = runtime/"stage/wechat-hermes-cli"
+    for path in (app, config, units, guest, runtime/"bridge"):
+        path.mkdir(parents=True, mode=0o700)
+    shutil.copyfile(base/"service.sh", app/"service.sh")
+    shutil.copyfile(base.parent/"agent-harness/cli_anything/wechat/core/identity.py", app/"identity.py")
+    (units/"hermes-wechat.service").touch()
+    display.bind(str(runtime/"bridge/desktop.sock"))
+    (runtime/"id").write_text("a"*64)
+    for root in (config,runtime,guest.parent):
+        (root/"ask.anchor").write_text("synthetic")
+        (root/"ask.sidebar").write_text("c"*64)
+    (guest/"wx-ask").write_text('import os,sys; assert sys.argv[1:] == ["host","a"*64]; print("one listener", os.environ["WX_BOT_NAME"])')
+    # Commands ahead of system utilities are confined to the temporary home.
+    for name, body in {
+        "systemctl": """case "$*" in
+          *hermes-wechat-ask.service) exit "${LEGACY:-3}" ;;
+          *is-active*hermes-wechat.service) echo "${STATE:-active}"; exit "${CODE:-0}" ;;
+        esac""",
+        "systemd-notify": 'test "$1" = WATCHDOG=1',
+        "sleep": "exit 42",
+        "podman": """case "$1" in
+          inspect) echo "hermes-wechat-assistant true ${OWNER:-private-v1} hermes-wechat-account" ;;
+          exec) case "$*" in *probe) exit "$PROBE";; esac ;;
+          *) exit 81 ;;
+        esac""",
+    }.items():
+        cmd = home/name
+        cmd.write_text("#!/bin/sh\n"+body+"\n")
+        cmd.chmod(0o700)
+
+    def invoke(action, code=0, **options):
+        env = dict(PATH=tmp+":/usr/bin", HOME=tmp, XDG_RUNTIME_DIR=tmp, WX_PERSIST="1",
+                   INVOCATION_ID="test", PROBE="0")
+        env.update(options)
+        result = subprocess.run([base/"wx-desk", action], env=env, timeout=4, capture_output=True, text=True)
+        assert result.returncode == code, (action, result.returncode, result.stderr)
+        return result.stdout
+
+    assert "one listener hermes" in invoke("listen")
+    (config/"bot-name").write_text("团子\n")
+    assert "one listener 团子" in invoke("listen")
+    assert "@团子 /ask" in invoke("--help")
+    for level, phrase in ((10,"登录"),(11,"原群"),(12,"不会重试"),(13,"同步")):
+        invoke("listen", 42, PROBE=str(level))
+        assert phrase in (runtime/"state").read_text()
+    invoke("listen", 42, LEGACY="0")
+    assert "临时监听" in (runtime/"state").read_text()
+    invoke("listen", 42, OWNER="foreign")
+    assert "等待私有桌面" in (runtime/"state").read_text()
+    (runtime/"ask.status").write_text("idle")
+    (runtime/"ask.error").write_text("offline")
+    assert "idle" in invoke("status", STATE="reloading")
+    assert "offline" in invoke("status", STATE="inactive", CODE="3")
+    assert "等待私有桌面" in invoke("status", OWNER="foreign")
+    (config/"catchup").touch()
+    invoke("pause")
+    assert "已暂停" in invoke("status")
+    assert (config/"paused").is_file() and not (config/"catchup").exists()
+    invoke("listen",42)
+    assert "已暂停" in (runtime/"state").read_text()
+    (guest.parent/"ask.sidebar").write_text("wrong")
+    invoke("ask",1)
+    assert (config/"paused").is_file()
+    (guest.parent/"ask.sidebar").write_text("c"*64)
+    invoke("ask")
+    assert not (config/"paused").exists()
+    (runtime/"ask.anchor").write_text("wrong group")
+    invoke("listen", 1)
+    (config/"ask.anchor").unlink()
+    invoke("ask", 1)
+    invoke("listen", 42)
+    assert "绑定" in (runtime/"state").read_text()
+    invoke("test-reply", 1)
+print("Service startup, auth wait, duplicate guard, pause, resume, wrong target and uncertain delivery OK")

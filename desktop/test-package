@@ -1,0 +1,77 @@
+#!/usr/bin/python3 -IB
+"""Build and run the CLI in a synthetic source tree without Git or a desktop."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+repo = Path(__file__).resolve().parents[1]
+package = Path("agent-harness/cli_anything/wechat")
+modules = """
+__init__ __main__ wechat_cli
+core/__init__ core/ask core/draft core/group_log core/identity core/mcp core/memory
+core/request core/voice core/web
+utils/__init__ utils/ask utils/dialog utils/photo utils/private_x11 utils/watch utils/wechat_backend
+"""
+files = [Path("wx-hermes"), Path("wx-ask"), Path("LICENSE")]
+files.extend(package / f"{module}.py" for module in modules.split())
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    source = home / "unpacked source"
+    build = source / "desktop/build-cli.sh"
+    archive = build.with_name("wechat-hermes-cli-watch.tar.gz")
+    for name in [*files, Path("desktop/build-cli.sh")]:
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(repo / name, source / name)
+
+    def run(*args, code=0):
+        result = subprocess.run(args, cwd=home, timeout=10, text=True, capture_output=True,
+                                env=dict(PATH="/usr/bin", HOME=tmp, LANG="C.UTF-8"))
+        assert result.returncode == code, (args, result.returncode, result.stderr)
+        return result
+
+    run(build)
+    original = archive.read_bytes()
+    os.utime(source / "wx-hermes", (1, 1))
+    (source / "wx-hermes").chmod(0o600)
+    for name in (".git/config", ".env", "desktop/ask.anchor", "chat.db", "wechat",
+                 package / "core/local_key.py", package / "tests/test_core.py",
+                 package / "utils/__pycache__/ask.pyc"):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("synthetic private data")
+    run(build)
+    assert archive.read_bytes() == original
+
+    app = home / "wechat-hermes-cli"
+    with tarfile.open(archive) as tar:
+        assert sorted(tar.getnames()) == sorted(f"{app.name}/{name}" for name in files)
+        assert all(member.isfile() for member in tar)
+        tar.extractall(home, filter="data")
+    assert "watch" in run(app / "wx-hermes", "--help").stdout
+    assert "wx-desk ask" in run(app / "wx-ask", code=1).stderr
+    run("/usr/bin/python3", "-IB", "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); from cli_anything.wechat.utils import ask",
+        app / "agent-harness")
+
+    def reject():
+        run(build, code=1)
+        assert archive.read_bytes() == original
+
+    identity = source / package / "core/identity.py"
+    saved = identity.rename(source / "saved.py")
+    reject()
+    os.mkfifo(identity)
+    reject()
+    identity.unlink()
+    identity.symlink_to(source / ".env")
+    reject()
+    identity.unlink()
+    saved.rename(identity)
+    identity.parent.rename(source / "redirect")
+    identity.parent.symlink_to(source / "redirect")
+    reject()
+print("CLI startup, reproducibility, file allowlist and safe rebuild OK")

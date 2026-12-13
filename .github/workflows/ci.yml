@@ -1,0 +1,29 @@
+name: 离线测试
+
+'on': [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: 安装系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-click python3-pyqt6 tzdata desktop-file-utils
+      - name: 运行离线测试，检查 CLI 包和桌面服务
+        run: |
+          env -i PATH=/usr/bin LANG=C.UTF-8 HOME=/nonexistent PYTHONPATH="$PWD/agent-harness" sh -eu -c '
+            test -x agent-harness/cli_anything/wechat/tests/fixture_codex.py
+            /usr/bin/python3 -B -m unittest discover -s agent-harness/cli_anything/wechat/tests -v
+            ./desktop/build-cli.sh
+            ./desktop/test-package
+            ./desktop/test-service
+            ./desktop/test-install
+          '

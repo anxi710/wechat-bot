@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+unset WX_BOT_NAME
+cd "$(dirname "$0")"
+tests=agent-harness/cli_anything/wechat/tests
+export PYTHONPATH="$PWD/agent-harness"
+/usr/bin/python3 -B -m unittest discover -s "$tests" -v
+
+isolated() {
+    runtime=$(mktemp -d)
+    trap 'rm -rf -- "$runtime"' EXIT
+    if [ "$1" = private ]; then
+        set -- xvfb-run -a -f "$runtime/Xauthority" -s "-screen 0 1280x1024x24 -auth $runtime/Xauthority" \
+            env QT_QPA_PLATFORM=xcb QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 QT_SCALE_FACTOR=1.5 \
+            WX_PRIVATE_FIXTURE="$2" /usr/bin/python3 "$tests/watch_fixture.py"
+    fi
+    env -i USER="$(id -un)" PATH=/usr/bin XDG_DATA_DIRS=/usr/local/share:/usr/share LANG=C.UTF-8 HOME="$runtime" XDG_RUNTIME_DIR="$runtime" \
+        PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PYTHONPATH" WX_ISOLATED_FIXTURE=1 \
+        XDG_CURRENT_DESKTOP=unknown GIO_USE_VFS=local \
+        timeout 75s dbus-run-session -- "$@"
+    rm -rf -- "$runtime"
+    trap - EXIT
+}
+isolated xvfb-run -a env QT_QPA_PLATFORM=xcb QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 \
+    /usr/bin/python3 "$tests/qt_fixture.py"
+isolated xvfb-run -a env QT_QPA_PLATFORM=xcb QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 \
+    /usr/bin/python3 "$tests/watch_fixture.py"
+isolated private success
+isolated private silent
+isolated private ask
+isolated env LIBGL_ALWAYS_SOFTWARE=1 kwin_wayland --virtual --no-kactivities \
+    --no-global-shortcuts --no-lockscreen --socket wx-fixture \
+    --exit-with-session "/usr/bin/python3 $tests/wayland_fixture.py"

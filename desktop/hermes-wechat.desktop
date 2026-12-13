@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=WeChat Bot 微信登录
+Comment=打开备用号的私有微信桌面，关闭窗口后继续在后台运行
+Exec=wx-desk open
+Icon=/opt/wechat/icons/wechat.png
+Terminal=false
+StartupNotify=false
+Categories=Network;InstantMessaging;
+Keywords=Bot;WeChat;微信;登录;
