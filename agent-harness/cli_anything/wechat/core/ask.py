@@ -1,7 +1,6 @@
 """Private desktop protocol for a question and bounded same-group text context."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-import base64
 import os
 from pathlib import Path
 import re
@@ -16,37 +15,14 @@ from .intent import IntentBatch, MAX_BATCH, valid_labels
 from .identity import BOT_NAME
 from .jobs import AnswerJobs, Question
 from .memory import DailyMemory, local_time, slot
-from .protocol import (ALBUM_LIMIT, HELP, MAX_DETAILS, MAX_PHOTOS, PHOTOS, PHOTO_LIMIT, STATUS,
-                       STOP, WAKE, parse, read, reply, send, supplement)
+from .protocol import (HELP, STATUS, WAKE, checked_details, checked_photos, parse,
+                       parse_numbered_question, read, read_ready, reply, send, supplement)
 from .recovery import Recovery
 from .voice import HELP_TEXT, farewell, greeting, status_reply
 from .web import public_query, sourced_reply, supplemental
 from .request import LIMIT, Refused, Request, checked, encode_json, now, packet
 
 PHOTO_ERROR = "这组图我没能完整读到。请把照片连续发完再提问，每组最多 9 张，单张不超过 12 MiB。"
-
-
-def checked_photo(encoded):
-    if not isinstance(encoded, str) or len(encoded) > PHOTO_LIMIT*4//3:
-        raise Refused("图片数据过长或格式不符。")
-    try:
-        raw = base64.b64decode(encoded, validate=True)
-    except ValueError:
-        raise Refused("图片编码无效。") from None
-    if (not 32 < len(raw) <= PHOTO_LIMIT or not raw.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
-            or not raw.endswith(b"IEND\xaeB\x60\x82")
-            or not 0 < int.from_bytes(raw[16:20])*int.from_bytes(raw[20:24]) <= 25_000_000):
-        raise Refused("无法确认图片格式或尺寸。")
-    return raw
-
-
-def checked_photos(images):
-    if not isinstance(images, list) or len(images) > MAX_PHOTOS:
-        raise Refused("图片数量不符。")
-    photos = tuple(checked_photo(img) for img in images)
-    if sum(map(len, photos)) > ALBUM_LIMIT:
-        raise Refused("本次照片过大。")
-    return photos
 
 
 def model_text(proc, cancel, request, **context):
@@ -144,9 +120,7 @@ def admitted(times):
 
 
 def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=None):
-    start = read(proc.stdout)
-    if set(start) != {"event", "binding", "baseline", "awake", "history"} or start["event"] != "ready":
-        raise Refused("未能绑定原测试群，请确认已登录且打开原群，输入框为空。")
+    start = read_ready(proc.stdout)
     if anchor and group_tag(anchor["container"], start["binding"]) != anchor["tag"]:
         raise Refused("原群记录与本次绑定不符。")
     log = GroupLog(anchor["container"] if anchor else container, start["binding"])
@@ -217,9 +191,8 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                 text = checked(data["text"])
                 offset = recovery.offset(data) if kind == "resume" else 0
                 if key is not None:
-                    question = parse(text, standby=not session.awake)
-                    if (not question or not re.fullmatch("[a-f0-9]{32}", key)
-                            or not jobs.can_add(key)):
+                    question = parse_numbered_question(text, key, standby=not session.awake)
+                    if not question or not jobs.can_add(key):
                         raise Refused("原群问题序号或正文不符。")
                     history, memories = memory.context(local_time())
                     if offset:
@@ -230,12 +203,7 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                     recovery.add(key, record, offset)
             elif kind == "ask":
                 task = jobs.begin(key)
-                details = data.get("details", [])
-                if not isinstance(details, list) or len(details) > MAX_DETAILS:
-                    raise Refused("问题补充不符合要求。")
-                details = [supplement(t) or (not parse(t) and parse(t, natural=True)) for t in details]
-                if not all(details):
-                    raise Refused("问题补充不符合要求。")
+                details = checked_details(data.get("details", []))
                 limited = not admitted(calls)
                 detail = connection + f"最近一问附带 {len(task.history)} 条原文、{len(task.memories)} 条摘要要点"
                 try:

@@ -1,4 +1,5 @@
 """Shared command syntax, message limits and JSON lines for the private desktop."""
+import base64
 import json
 import re
 
@@ -83,6 +84,44 @@ def supplement(text):
     return " ".join(body.split())
 
 
+def parse_numbered_question(text, key, *, standby):
+    question = parse(text, standby=standby)
+    if question and re.fullmatch("[a-f0-9]{32}", key):
+        return question
+
+
+def checked_details(details):
+    if not isinstance(details, list) or len(details) > MAX_DETAILS:
+        raise Refused("问题补充不符合要求。")
+    parsed = [supplement(text) or (not parse(text) and parse(text, natural=True)) for text in details]
+    if not all(parsed):
+        raise Refused("问题补充不符合要求。")
+    return parsed
+
+
+def checked_photo(encoded):
+    if not isinstance(encoded, str) or len(encoded) > PHOTO_LIMIT*4//3:
+        raise Refused("图片数据过长或格式不符。")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise Refused("图片编码无效。") from None
+    if (not 32 < len(raw) <= PHOTO_LIMIT or not raw.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+            or not raw.endswith(b"IEND\xaeB\x60\x82")
+            or not 0 < int.from_bytes(raw[16:20])*int.from_bytes(raw[20:24]) <= 25_000_000):
+        raise Refused("无法确认图片格式或尺寸。")
+    return raw
+
+
+def checked_photos(images):
+    if not isinstance(images, list) or len(images) > MAX_PHOTOS:
+        raise Refused("图片数量不符。")
+    photos = tuple(checked_photo(img) for img in images)
+    if sum(map(len, photos)) > ALBUM_LIMIT:
+        raise Refused("本次照片过大。")
+    return photos
+
+
 def reply(text):
     line = " ".join(checked(text).split())
     if (len(line) > 500 or re.search(r"[@＠\u200d]", line) or parse(line) is not None
@@ -98,6 +137,13 @@ def read(stream):
     data = json.loads(line)
     if not isinstance(data, dict):
         raise Refused("本机数据格式不符。")
+    return data
+
+
+def read_ready(stream):
+    data = read(stream)
+    if set(data) != {"event", "binding", "baseline", "awake", "history"} or data["event"] != "ready":
+        raise Refused("未能绑定原测试群，请确认已登录且打开原群，输入框为空。")
     return data
 
 

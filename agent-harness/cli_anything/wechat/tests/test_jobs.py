@@ -98,3 +98,36 @@ class HostJobs(unittest.TestCase):
         self.replay(pending + [resume], error="原群问题序号或正文不符")
         self.assertEqual(self.recovery.add.call_count, MAX_PENDING)
         self.recovery.consume.assert_not_called()
+
+    def test_ask_checks_id_then_details_before_reporting_a_bad_album(self):
+        key = "a"*32
+        invalid = dict(event="ask", id="b"*32, details=None, photos=None)
+        self.assertEqual(self.replay([("line", key), invalid], error="待答的问题序号不符"),
+                         ([], [], b""))
+        for details in (None, ["只看周末"] * 7, ["只看周末", "/ask 另一个问题"], ["/stop"]):
+            with self.subTest(details=details):
+                request = dict(invalid, id=key, details=details)
+                self.assertEqual(self.replay([("line", key), request], error="问题补充不符合要求"),
+                                 ([], [], b""))
+
+    def test_invalid_photos_use_only_the_local_reply_and_respect_rate_limits(self):
+        key = "a"*32
+        request = dict(event="ask", id=key, photos=["!"])
+        flags, retired, output = self.replay([("line", key)] + [request] * 11)
+        self.assertFalse(flags or retired)
+        stream = io.BytesIO(output)
+        for _ in range(10):
+            response = ask.read(stream)
+            self.assertEqual(response["id"], key)
+            self.assertIn("没能完整读到", response["answer"])
+        self.assertEqual(ask.read(stream), {"id": key, "answer": None})
+        self.assertFalse(stream.read())
+
+    def test_terminal_events_abort_before_the_next_request(self):
+        key = "a"*32
+        for kind, error in (("uncertain", "发送状态不明"), ("window", "群标题"),
+                            ("history", "无法确认原群消息"), ("expired", "等待超时"),
+                            ("unknown", "监听数据格式不符")):
+            with self.subTest(kind=kind):
+                events = [("line", key), dict(event=kind), ("ask", key)]
+                self.assertEqual(self.replay(events, error=error), ([], [], b""))

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from cli_anything.wechat.core.ask import checked_photos
+from cli_anything.wechat.core.protocol import checked_photos
 from cli_anything.wechat.core.request import Refused
 from cli_anything.wechat.utils.photo import album, selection
 from cli_anything.wechat.utils.watch import row_keys
@@ -38,7 +38,7 @@ class PhotoTests(unittest.TestCase):
         for bad in (None, [123], ["!"], ["file:///tmp/a"], [huge], [encoded]*10, [encode(png[:-1])]):
             with self.assertRaises(Refused):
                 checked_photos(bad)
-        with patch("cli_anything.wechat.core.ask.ALBUM_LIMIT", len(png)):
+        with patch("cli_anything.wechat.core.protocol.ALBUM_LIMIT", len(png)):
             with self.assertRaises(Refused):
                 checked_photos([encoded, encoded])
 
