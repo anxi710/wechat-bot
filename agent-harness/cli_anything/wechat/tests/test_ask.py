@@ -284,19 +284,21 @@ class AskTests(unittest.TestCase):
                 result = classify(Mock(), ["背景"*110]*12, "本题"*200, ["长消息"*120]*MAX_BATCH, Event())
                 self.assertEqual(result, labels if len(labels) == MAX_BATCH else "-"*MAX_BATCH)
 
-    def test_only_echoed_public_keywords_are_available_in_same_chat(self):
+    def test_public_topics_require_confirmation_and_do_not_cross_chat_boundaries(self):
         child = Mock(stdout=io.BytesIO(), stdin=io.BytesIO())
         child.poll.return_value = None
         send(child.stdout, event="ready", binding="a"*64, baseline=["早"], awake=True, history=False)
-        for i in range(6):
+        for i in range(7):
             if i == 3:
                 send(child.stdout, event="chat", awake=False)
-            if i == 5:
+            if i == 6:
                 send(child.stdout, event="chat", awake=True)
             key = str(i)*32
-            prefix = "@hermes " if i in (3, 4) else ""
+            prefix = "@hermes " if i in (3, 4, 5) else ""
             send(child.stdout, event="line", text=f"{prefix}/ask 公开问题{i}", id=key)
             send(child.stdout, event="ask", id=key)
+            if i == 4:
+                send(child.stdout, event="line", text="合成答案")
             send(child.stdout, event="sent" if i != 1 else "skip", id=key)
         send(child.stdout, event="stop")
         child.stdout.seek(0)
@@ -313,4 +315,4 @@ class AskTests(unittest.TestCase):
               patch("concurrent.futures.ThreadPoolExecutor.submit", side_effect=immediate),
               patch("cli_anything.wechat.core.ask.generate", side_effect=respond), self.assertRaises(Refused)):
             bridge(child, Mock(), "test")
-        self.assertEqual(topics, ["", "已搜0", "已搜0", "", "", ""])
+        self.assertEqual(topics, ["", "已搜0", "已搜0", "", "", "已搜4", ""])

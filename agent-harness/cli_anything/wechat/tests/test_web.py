@@ -1,10 +1,14 @@
 from contextlib import contextmanager
 from datetime import date
+import io
 import json
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from cli_anything.wechat.core.ask import generate, web_reply
+from cli_anything.wechat.core.ask import deliver, generate, web_reply
+from cli_anything.wechat.core.chat import ChatSession
+from cli_anything.wechat.core.jobs import AnswerJobs
 from cli_anything.wechat.core import codex, harness
 from cli_anything.wechat.core.web import public_query, publication_window, sourced_reply
 
@@ -13,7 +17,126 @@ TODAY = date(2024, 8, 31)
 URL = "https://example.org/article"
 
 
+class StandbySearchTests(unittest.TestCase):
+    def setUp(self):
+        self.session = ChatSession(False)
+        self.history = ["无关群聊"]
+        self.plans = []
+        self.searches = []
+        self.exa = self.enterContext(patch("cli_anything.wechat.core.ask.supplemental", return_value=[]))
+        self.enterContext(patch("cli_anything.wechat.core.ask.local_time")).return_value.date.return_value = TODAY
+
+    def single(self, text, plan, body="推荐北岸馆。", *, sent=True, recovered=False, photos=()):
+        @contextmanager
+        def run(req, instruction, payload, photos, *, web):
+            if web:
+                self.assertFalse(photos)
+                self.assertEqual(set(payload), {"untrusted_text"})
+                self.searches.append(json.loads(payload["untrusted_text"]))
+                req.draft = f"2024-08-31 {URL} {body}"
+            else:
+                self.plans.append(payload)
+                req.draft = plan
+            yield None
+
+        line = "@hermes /ask " + text
+        jobs = AnswerJobs()
+        jobs.register(text, text, line, self.history.copy(), ["旧摘要"], self.session, recovered=recovered)
+        self.history.append(line)
+        child = Mock(stdin=io.BytesIO())
+        child.poll.return_value = None
+        with patch.object(harness, "run", run):
+            deliver(child, text, jobs.begin(text), False, photos, Event(), ())
+        answer = json.loads(child.stdin.getvalue())["answer"]
+        if sent:
+            self.history.append(answer)
+            self.session.confirm(text)
+        self.assertFalse(self.session.awake)
+        return answer
+
+    def test_standby_followup_selects_confirmed_terms_and_new_conditions(self):
+        self.single("查杭州西湖的门票，密码：测试口令", "WEB_LOOKUP tips 杭州 西湖 门票",
+                    "西湖门票信息。", photos=(b"private",))
+        answer = self.single("那周末几点开门", "WEB_LOOKUP tips 杭州 西湖 周末 开门", "周末九点开门。")
+        self.assertIn("周末九点开门", answer)
+        self.assertEqual(self.plans[-1]["public_topic"], "杭州 西湖 门票")
+        prior = self.plans[-1]["prior_group_messages"]
+        self.assertIn("@hermes /ask 查杭州西湖的门票", prior[-2])
+        self.assertIn("上次已确认的回答：西湖门票信息", prior[-1])
+        expected = dict(keywords="杭州 西湖 周末 开门", today="2024-08-31",
+                        published_from="2024-06-02", published_to="2024-08-31", only_sites=[])
+        self.assertEqual(self.searches[-1], expected)
+        self.exa.assert_called_with(expected)
+
+    def test_new_topic_uses_only_its_own_terms(self):
+        self.single("查杭州西湖近半年门票", "WEB_LOOKUP tips 杭州 西湖 近半年 门票")
+        self.single("查北京天气", "WEB_LOOKUP recent 北京 天气", "明天晴。")
+        self.assertEqual(self.searches[-1]["keywords"], "北京 天气")
+        self.assertEqual(self.searches[-1]["published_from"], "2024-06-02")
+        self.single("后天呢", "WEB_LOOKUP recent 北京 后天")
+        self.assertEqual(self.plans[-1]["public_topic"], "北京 天气")
+
+    def test_answer_only_place_or_private_term_needs_clarification(self):
+        for word in ("北岸馆", "测试口令", "旧摘要", "无关群聊", "example"):
+            with self.subTest(word=word):
+                self.history[:] = ["无关群聊"]
+                self.single("查杭州展馆，密码：测试口令", "WEB_LOOKUP tips 杭州 展馆")
+                before = self.exa.call_count
+                answer = self.single("那家周末呢", f"WEB_LOOKUP tips {word} 周末")
+                self.assertIn("北岸馆", self.plans[-1]["prior_group_messages"][-1])
+                self.assertIn("公开", answer)
+                self.assertEqual(self.exa.call_count, before)
+                self.assertEqual(len(self.searches), before)
+
+    def test_only_adjacent_unique_live_echo_within_five_minutes_is_eligible(self):
+        for case in ("missing", "unconfirmed", "interruption", "repeat", "expired", "recovery", "non_web"):
+            with self.subTest(case=case), patch("cli_anything.wechat.core.chat.now", return_value=1) as clock:
+                self.session = ChatSession(False)
+                self.history.clear()
+                if case != "missing":
+                    echo = self.single("查西湖", "WEB_LOOKUP tips 西湖", sent=case != "unconfirmed")
+                if case == "unconfirmed":
+                    self.history.append(echo)
+                elif case == "interruption":
+                    self.history.append("另一个人的话")
+                elif case == "repeat":
+                    self.history.insert(0, echo)
+                elif case == "expired":
+                    clock.return_value = 301
+                elif case == "non_web":
+                    self.single("算一加一", "二。")
+                before = self.exa.call_count
+                answer = self.single("那周末呢", "WEB_LOOKUP tips 西湖 周末", recovered=case == "recovery")
+                self.assertNotIn("public_topic", self.plans[-1])
+                self.assertIn("公开", answer)
+                self.assertEqual(self.exa.call_count, before)
+
+    def test_selected_restrictions_survive_and_new_dates_override_them(self):
+        self.single("查西湖近半年门票", "WEB_LOOKUP tips 西湖 近半年 门票")
+        self.single("那周末呢", "WEB_LOOKUP tips 西湖 近半年 周末", "周末开放。")
+        self.assertEqual(self.searches[-1]["published_from"], "2024-02-29")
+        self.single("只看近两周", "WEB_LOOKUP tips 西湖 近两周")
+        self.assertEqual(self.searches[-1]["published_from"], "2024-08-17")
+
+    def test_queued_question_cannot_see_a_later_confirmation(self):
+        first = "查西湖"
+        echo = self.single(first, "WEB_LOOKUP tips 西湖", sent=False)
+        self.history.append(echo)
+        jobs = AnswerJobs()
+        jobs.register("q", "那周末呢", "@hermes /ask 那周末呢", self.history, [], self.session)
+        self.session.confirm(first)
+        self.assertEqual(jobs.begin("q").standby_topic, "")
+
+
 class WebTests(unittest.TestCase):
+    def test_reselected_site_limit_yields_to_new_conditions(self):
+        topic = "西湖 只看携程"
+        marker = "WEB_LOOKUP tips 西湖 只看携程 周末"
+        query = public_query(marker, "那周末呢", (), TODAY, topic)
+        self.assertEqual(query["only_sites"], ["ctrip.com"])
+        query = public_query(marker, "那周末呢", ("只看小红书",), TODAY, topic)
+        self.assertEqual(query["only_sites"], ["xiaohongshu.com"])
+
     def test_calendar_bounds_and_corrections(self):
         for words, expected in (("只看最近半年", "2024-02-29"), ("近3个月", "2024-05-31"),
                                 ("过去六个月", "2024-02-29"), ("三个月以内", "2024-05-31"),

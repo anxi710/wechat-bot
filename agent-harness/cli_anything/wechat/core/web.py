@@ -78,6 +78,9 @@ def public_query(marker, text, details, today, public_topic=""):
     keywords = " ".join(words)
     if len(keywords) > 80 or PRIVATE.search(keywords) or re.search(r"[a-z]\.[a-z]{2,}", keywords, re.I):
         return None
+    # Only limits selected again by the planner carry over. New corrections take precedence.
+    inherited = [word for word in public_topic.split() if word in words]
+    lines = (*inherited, *lines)
     start, end = publication_window(lines, today, fields[1])
     sites = []
     for line in reversed(lines):

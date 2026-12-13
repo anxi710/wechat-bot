@@ -79,6 +79,8 @@ wx-desk pause && wx-desk harness claude && wx-desk ask
 | `@hermes /status` | 查看剩余时间、队列和历史接续情况。 |
 | `@hermes /help` | 显示简短命令表。单发 `/help` 不响应。帮助和状态查询都不续时。 |
 
+待机时，收到联网答复后，可在 5 分钟内紧接着发 `@hermes /ask 那周末几点开门`。助手可沿用刚才查过的公开关键词。若中间有人插话，或要查的名称只在答复中出现，请在追问里写明公开名称。
+
 要改名，先用 `wx-desk name` 查看当前名称。运行 `wx-desk pause` 后执行 `wx-desk name 小助手`，再手动把备用号的群昵称改为「小助手」。核对目标群后运行 `wx-desk ask`，即可使用 `@小助手 /ask 你好`。改名不会改变原群绑定。
 
 ## 工作原理
