@@ -80,7 +80,7 @@ class AskTests(unittest.TestCase):
         for invalid in ("@harness /status", "/status", "@hermes /statuses", "@hermes /status\n/stop",
                         "引用 @hermes /status", "@hermes /status 现在"):
             self.assertFalse(STATUS.fullmatch(invalid))
-        with patch("cli_anything.wechat.core.ask.now", return_value=100):
+        with patch("cli_anything.wechat.core.voice.now", return_value=100):
             self.assertIn("待机", reply(status_reply(0,0,False,True)))
             self.assertNotIn("没有待答", status_reply(0,1,False,True))
             busy = reply(status_reply(225,2,True,False))
@@ -109,9 +109,9 @@ class AskTests(unittest.TestCase):
             path = Path(tmp)/"ask.until"
             gate = ChatWindow(path)
             self.assertTrue(gate.accept("@hermes /chat", 90))
-            with patch("cli_anything.wechat.core.ask.now", return_value=100):
+            with patch("cli_anything.wechat.core.chat.now", return_value=100):
                 self.assertEqual(ChatWindow(path).until, 390)
-            with patch("cli_anything.wechat.core.ask.now", return_value=390):
+            with patch("cli_anything.wechat.core.chat.now", return_value=390):
                 self.assertEqual(ChatWindow(path).until, 0)
 
     def test_greeting_rotation_survives_restarts_and_time_changes(self):

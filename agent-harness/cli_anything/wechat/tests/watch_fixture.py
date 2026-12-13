@@ -414,7 +414,7 @@ import subprocess, sys
 from cli_anything.wechat.core.ask import bridge
 from cli_anything.wechat.core.request import Refused
 with subprocess.Popen([sys.executable, "-B", "-c",
-    "import cli_anything.wechat.core.ask as c; c.CHAT_SECONDS=" + sys.argv[1] +
+    "import cli_anything.wechat.core.chat as c; c.CHAT_SECONDS=" + sys.argv[1] +
     "; from cli_anything.wechat.utils.ask import guest; raise SystemExit(guest(True))"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE) as watcher:
     try:

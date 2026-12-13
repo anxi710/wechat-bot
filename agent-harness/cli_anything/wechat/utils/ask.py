@@ -12,12 +12,13 @@ from types import SimpleNamespace
 
 from PyQt6.QtCore import QCoreApplication, QEventLoop, QTimer
 
-from ..core.ask import ChatWindow, HELP_TEXT, farewell, greeting, status_reply
+from ..core.chat import Action, ChatWindow
 from ..core.group_log import CONTEXT, HISTORY_LIMIT, group_tag, read_anchor, recordable
 from ..core.identity import BOT_NAME
 from ..core.intent import Candidates
 from ..core.protocol import HELP, RECALL, STATUS, STOP, WAKE, parse, read, reply, send
 from ..core.request import LIMIT, Refused, checked, now
+from ..core.voice import HELP_TEXT, farewell, greeting, status_reply
 from . import wechat_backend as ui
 from .private_x11 import PrivateDesktop, click_once, fit_history, server_pid, target_point, x
 from .watch import FIXED, TIME_ROW, Watch, overlap, row_keys, target
@@ -176,7 +177,7 @@ class AskWatch(Watch):
         resume = os.getenv("WX_PERSIST") == "1"
         emit_event("ready", binding=fingerprint(self.app, self.title, self.desktop.anchor),
                    baseline=self.readable(self.items, HISTORY_LIMIT if resume else CONTEXT),
-                   awake=bool(self.chat.until), history=resume)
+                   awake=self.chat.awake, history=resume)
         if resume:
             check_history(self, sys.stdin.buffer, emit_event)
 
@@ -309,7 +310,7 @@ class AskWatch(Watch):
             pos, text, at, key = row
             if label == "Q":
                 parent = None
-            if pos <= self.since_sync or now()-at >= 120 or now() >= self.chat.until:
+            if pos <= self.since_sync or now()-at >= 120 or not self.chat.active_at(now()):
                 continue
             if label == "D" and parent:
                 self.attach(text, relation=(parent, pos, at))
@@ -320,7 +321,7 @@ class AskWatch(Watch):
         return bool(self.candidates)
 
     def attach(self, text, relation=None):
-        if not self.chat.until:
+        if not self.chat.awake:
             return False
         active = self.tasks.active
         if not self.tasks.attach(text, self.sequence, now(), relation, self.clicked or self.wrote):
@@ -328,7 +329,7 @@ class AskWatch(Watch):
         if active and not self.tasks.active:
             self.expires = None
         if parse(text):
-            self.chat.accept(text, now())
+            self.chat.renew(now())
         return True
 
     def ingest(self, text, plain, *, recovered=0):
@@ -349,21 +350,19 @@ class AskWatch(Watch):
                 self.report = (self.sequence, text, now(), secrets.token_hex(16))
         elif self.tasks.rows and (recovered or text in PHOTOS or "@" in text or parse(text)) and self.attach(text):
             pass
-        elif not self.chat.until and self.tasks.full and WAKE.fullmatch(text):
-            emit_event("skip")
-        elif self.chat.accept(text, now()):
-            if STOP.fullmatch(text):
+        elif action := self.chat.transition(text, now(), full=self.tasks.full):
+            if action is Action.STOP:
                 self.close_chat(text)
-            elif self.tasks.full:
+            elif action is Action.SKIP:
                 emit_event("skip")
             else:
                 key = secrets.token_hex(16)
-                wake = bool(WAKE.fullmatch(text))
+                wake = action is Action.WAKE
                 self.tasks.append((self.sequence, text, now(), key), wake=wake)
                 if wake:
                     emit_event("chat", awake=True)
                     key = None
-        elif not recovered and now() < self.chat.until and parse(text, natural=True):
+        elif not recovered and self.chat.active_at(now()) and parse(text, natural=True):
             self.candidates.append((self.sequence, text, now(), secrets.token_hex(16)))
         if recovered:
             if key:
@@ -384,7 +383,7 @@ class AskWatch(Watch):
     def source(self):
         position, original, received, _ = self.report if self.reporting else self.tasks.rows[0]
         if original is None:
-            return not self.chat.until and now()-received < 5 and position >= self.since_sync
+            return not self.chat.awake and now()-received < 5 and position >= self.since_sync
         index = len(self.items) - 1 - (self.sequence - position)
         if now() - received > 120 or position <= self.since_sync:
             return False
@@ -438,7 +437,7 @@ class AskWatch(Watch):
     def step(self):
         tasks = self.tasks
         fast = self.report or tasks.rows or self.candidates or now() < self.fast_until
-        interval = 180 if fast else 450 if self.chat.until else 900
+        interval = 180 if fast else 450 if self.chat.awake else 900
         next_poll = now() + interval / 1000
         self.timer.start(interval)
         if now() >= self.pulse:
@@ -478,7 +477,7 @@ class AskWatch(Watch):
             busy = bool(tasks.active)
             waiting = sum(bool(parse(row[1], natural=True)) for row in tasks.rows) - int(busy)
             return self.write(reply(status_reply(self.chat.until, waiting, busy, self.connected)))
-        if not self.report and self.chat.until and self.candidates:
+        if not self.report and self.chat.awake and self.candidates:
             # Explicit commands keep their priority even in a burst of unrelated messages.
             pending = self.route()
             if (pending and tasks.answer is not None and tasks.active not in tasks.before_chat
@@ -492,7 +491,7 @@ class AskWatch(Watch):
             key = tasks.active if parse(original, natural=True) else None
             if key and not parse(original):
                 # Only a confirmed conversational turn renews the window.
-                self.chat.accept("/ask", received)
+                self.chat.renew(received)
             emit_event("writing", id=key)
             if key and read(sys.stdin.buffer) != {"write": key}:
                 raise Refused("问题未能安全移出补答队列。")

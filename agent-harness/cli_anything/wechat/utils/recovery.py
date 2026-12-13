@@ -1,6 +1,5 @@
 """Restore the original desktop view before accepting the host's replay plan."""
 from ..core.group_log import HISTORY_LIMIT
-from ..core.identity import BOT_NAME
 from ..core.jobs import MAX_PENDING
 from ..core.protocol import STOP, parse, read
 from ..core.request import Refused, now
@@ -64,8 +63,8 @@ def resume(watch, batch, end, *, singles=None):
                    for row, text in zip(rows, batch))):
         raise Refused("原群补答的消息顺序不符。")
     if singles is None:
-        watch.chat.accept(f"@{BOT_NAME} /chat", now())
-    elif (watch.chat.until or not isinstance(singles, list) or not 1 <= len(singles) <= MAX_PENDING
+        watch.chat.wake(now())
+    elif (watch.chat.awake or not isinstance(singles, list) or not 1 <= len(singles) <= MAX_PENDING
           or any(type(n) is not int or not 1 <= n <= len(batch) or not parse(batch[-n], standby=True)
                  for n in singles) or len(set(singles)) != len(singles)):
         raise Refused("单次补答与原群问题不符。")

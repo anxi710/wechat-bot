@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from threading import Event
 
+from .chat import ChatSession
 from .request import Refused
 
 MAX_PENDING = 10
@@ -12,7 +13,7 @@ class Question:
     text: str
     history: list
     memories: list
-    session: dict
+    session: ChatSession
     recovered: bool = False
     inferred: bool = False
 

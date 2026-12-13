@@ -14,7 +14,7 @@ package = "agent-harness/cli_anything/wechat"
 files = ["wx-hermes", "wx-ask", "LICENSE"]
 for folder, modules in (
     ("", "__init__ __main__ wechat_cli"),
-    ("core/", "__init__ ask claude codex draft group_log harness identity intent jobs mcp memory protocol recovery request voice web"),
+    ("core/", "__init__ ask chat claude codex draft group_log harness identity intent jobs mcp memory protocol recovery request voice web"),
     ("utils/", "__init__ ask dialog photo private_x11 recovery replies watch wechat_backend"),
 ):
     files.extend(f"{package}/{folder}{module}.py" for module in modules.split())

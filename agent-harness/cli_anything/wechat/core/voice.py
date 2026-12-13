@@ -2,8 +2,14 @@
 import json
 from random import SystemRandom
 
+from .harness import PROVIDER
 from .identity import BOT_NAME, HEADER
 from .memory import atomic_write, local_time
+from .request import now
+
+HELP_TEXT = (f"「{HEADER}」@{BOT_NAME} /ask <问题> 待机单问｜@{BOT_NAME} /chat 连聊 5 分钟｜/ask <问题> 或直接问续时｜"
+             f"/stop 结束｜@{BOT_NAME} /status 状态｜@{BOT_NAME} /help 帮助。支持引用、1–9 张图。"
+             f"待机仍记录，{PROVIDER} 处理，公开搜索词可发 Exa。")
 
 OPENINGS = (
     "我从奥林匹斯偷了五分钟。/ask 问点能让诸神{challenge}的。每问一次，我再偷五分钟。",
@@ -112,3 +118,14 @@ def farewell(manual, directory=None):
     name = "stops.json" if manual else "timeouts.json"
     line = rotate(MANUAL if manual else TIMEOUT, directory/name if directory else None)
     return f"「{HEADER} · {local_time():%H:%M}」{line}"
+
+
+def status_reply(until, waiting, busy, connected):
+    left = max(0, int(until-now()))
+    mode = (f"本轮还剩 {left//60} 分 {left%60:02} 秒，直接问就能续杯。" if left else
+            "正在待机，艾特我加 /chat 就开聊。")
+    work = "正在答题" if busy else "随时接单" if left else "没有待答问题"
+    if waiting:
+        work = (work + "，另有 " if busy else "") + f"{waiting} 题排队"
+    history = "记录已接上" if connected else "历史有缺口，正在记新消息"
+    return f"「{HEADER} · {local_time():%H:%M}」在线。{mode}{work}。{history}。"
