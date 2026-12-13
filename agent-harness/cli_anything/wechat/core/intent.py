@@ -88,10 +88,11 @@ class IntentBatch:
     def select(self, key):
         if self.phase is not Phase.SELECTABLE or key not in self._picks:
             raise Refused("待接话的消息已变化。")
-        choice = self._picks.pop(key)
+        question, text, history, end, memories = self._picks.pop(key)
         if not self._picks:
             self.phase = Phase.IDLE
-        return choice
+        # Keep one shared history until the desktop claims a question.
+        return question, text, history[:end], memories
 
 
 class Candidates:

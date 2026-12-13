@@ -1,4 +1,4 @@
-"""Exercise cancellation at the host boundary without any live model or file access."""
+"""Exercise host queue admission and cancellation without any live model or file access."""
 from concurrent.futures import Future
 from inspect import signature
 import io
@@ -6,13 +6,18 @@ import unittest
 from unittest.mock import Mock, patch
 
 from cli_anything.wechat.core import ask
+from cli_anything.wechat.core.jobs import MAX_PENDING
 
 
 class HostJobs(unittest.TestCase):
-    def replay(self, events, *, stalled=False, error="监听已停止"):
+    def replay(self, events, *, history=(), stalled=False, error="监听已停止"):
         source, target = io.BytesIO(), io.BytesIO()
         ask.send(source, event="ready", binding="c"*64, awake=True, history=False, baseline=[])
-        for kind, key in events:
+        for event in events:
+            if isinstance(event, dict):
+                ask.send(source, **event)
+                continue
+            kind, key = event
             data = {"text": "/ask 测试"} if kind == "line" else {}
             ask.send(source, event=kind, id=key, **data)
         ask.send(source, event="stop")
@@ -26,7 +31,7 @@ class HostJobs(unittest.TestCase):
                 flags.append(signature(fn).bind(*args).arguments["cancel"])
                 if stalled:
                     return future
-            future.set_result(None)
+            future.set_result("Q" if fn is ask.classify else None)
             return future
 
         retired = []
@@ -34,8 +39,10 @@ class HostJobs(unittest.TestCase):
               patch.object(ask, "Recovery") as recovery,
               patch.object(ask.ThreadPoolExecutor, "submit", side_effect=submit),
               self.assertRaisesRegex(ask.Refused, error)):
-            memory.return_value.context.return_value = ([], [])
-            recovery.return_value.retire.side_effect = lambda key: retired.append((key, target.tell()))
+            memory.return_value.context.return_value = (list(history), [])
+            self.recovery = recovery.return_value
+            self.recovery.offset.return_value = 1
+            self.recovery.retire.side_effect = lambda key: retired.append((key, target.tell()))
             ask.bridge(child, Mock(), "test")
         return flags, retired, target.getvalue()
 
@@ -70,3 +77,24 @@ class HostJobs(unittest.TestCase):
         self.assertFalse(flags[0].is_set())
         self.assertEqual(retired, [(b, 0), (a, 0)])
         self.assertEqual(ask.read(io.BytesIO(output)), {"write": a})
+
+    def test_duplicate_line_cannot_register_the_same_id_twice(self):
+        key = "a"*32
+        self.replay([("line", key), ("line", key)], error="原群问题序号或正文不符")
+        self.recovery.add.assert_called_once()
+
+    def test_line_claiming_a_candidate_id_blocks_selection_before_consumption(self):
+        key, text = "a"*32, "几点出发？"
+        route = dict(event="route", lines=[[key, text]], parent=None)
+        with patch.object(ask.IntentBatch, "select") as select:
+            _, _, output = self.replay([route, ("labels", None), ("line", key), ("selected", key)],
+                                       history=[text], error="待接话的消息已变化")
+        self.assertEqual(ask.read(io.BytesIO(output)), {"labels": "Q"})
+        select.assert_not_called()
+
+    def test_full_queue_rejects_resume_before_consuming_offset(self):
+        pending = [("line", f"{i:032x}") for i in range(MAX_PENDING)]
+        resume = dict(event="resume", id="f"*32, text="/ask 补答", offset=1)
+        self.replay(pending + [resume], error="原群问题序号或正文不符")
+        self.assertEqual(self.recovery.add.call_count, MAX_PENDING)
+        self.recovery.consume.assert_not_called()

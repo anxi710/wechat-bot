@@ -89,7 +89,7 @@
 | 可选 | `selected` | 每个 `Q` 只能领取一次。最后一个问题被领取后回到空闲。 |
 | 任意 | `discard` 或 `chat` | 取消本批判断，清空候选并回到空闲。迟到的结果不再生效。 |
 
-[bridge()](cli_anything/wechat/core/ask.py) 负责与桌面通信、提交模型任务和维护待答队列。[AskWatch](cli_anything/wechat/utils/ask.py) 负责核对可见消息、合并补充和发送。分类期间先到的答案仍按原问题编号暂存。修改这条路径时，先运行[批次转换测试](cli_anything/wechat/tests/test_batch_context.py)和[并发测试](cli_anything/wechat/tests/test_intent_races.py)。
+[bridge()](cli_anything/wechat/core/ask.py) 负责与桌面通信和调度模型任务。桌面领取问题时，`IntentBatch` 截取该问题之前的原文。[AskWatch](cli_anything/wechat/utils/ask.py) 负责核对可见消息、合并补充和发送。分类期间先到的答案仍按原问题编号暂存。修改这条路径时，先运行[批次转换测试](cli_anything/wechat/tests/test_batch_context.py)和[并发测试](cli_anything/wechat/tests/test_intent_races.py)。
 
 ### 回复队列与取消
 
@@ -104,7 +104,9 @@
 | 已有草稿 | 写入前收到补充 | 丢弃草稿，直接重算。 |
 | 等待、修改中或已有草稿 | 原问题撤回或关闭连聊 | 取消优先于重算。跳过未发出的答案。已点击的回复只等回显。 |
 
-宿主机 [AnswerJobs](cli_anything/wechat/core/jobs.py) 保存每个问题的上下文和当前任务的取消信号。收到取消请求后，仍须等原任务结束。重算沿用问题编号，使用新的取消信号。`bridge()` 先移除补答资格，再向桌面确认可以写入。发送或跳过后才移除问题快照。
+宿主机 [AnswerJobs](cli_anything/wechat/core/jobs.py) 统一登记指令提问、自然提问和补答，保存每题的引用、上下文和所属会话。`bridge()` 先核对编号和队列余量，再领取候选问题或消耗补答记录。
+
+收到取消请求后，仍须等原任务结束。重算沿用问题编号，使用新的取消信号。`bridge()` 先移除补答资格，再向桌面确认可以写入。发送或跳过后才移除问题快照。
 
 ### 掉线和补答
 
