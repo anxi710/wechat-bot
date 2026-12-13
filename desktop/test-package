@@ -11,7 +11,7 @@ repo = Path(__file__).resolve().parents[1]
 package = Path("agent-harness/cli_anything/wechat")
 modules = """
 __init__ __main__ wechat_cli
-core/__init__ core/ask core/claude core/codex core/draft core/group_log core/harness core/identity core/mcp core/memory
+core/__init__ core/ask core/claude core/codex core/draft core/group_log core/harness core/identity core/intent core/mcp core/memory
 core/request core/voice core/web
 utils/__init__ utils/ask utils/dialog utils/photo utils/private_x11 utils/watch utils/wechat_backend
 """

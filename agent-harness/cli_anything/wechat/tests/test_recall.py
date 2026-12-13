@@ -50,10 +50,11 @@ class RecallTests(WatchCase):
     def test_recall_discards_pending_classification_before_later_resend(self):
         w = self.w
         self.show(["甲", "乙", "周末去哪？"])
-        w.routing = (list(w.candidates), None)
-        w.candidates.clear()
+        with patch.object(ask, "now", return_value=now()+2):
+            self.assertTrue(w.route())
+        self.assertTrue(w.candidates.waiting)
         self.show(["甲", "乙", NOTICE])
-        self.assertFalse(w.routing or w.candidates or w.queue)
+        self.assertFalse(w.candidates or w.queue)
         self.assertEqual(len(self.events("discard")), 1)
         self.show(["甲", "乙", NOTICE, QUESTION])
         self.assertEqual([entry[1] for entry in w.queue], [QUESTION])

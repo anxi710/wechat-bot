@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from cli_anything.wechat.core.ask import ChatWindow, supplement
+from cli_anything.wechat.core.intent import Candidates
 from cli_anything.wechat.core.request import Refused, now
 from cli_anything.wechat.utils.ask import AskWatch, gap_boundary
 from cli_anything.wechat.utils.watch import row_keys
@@ -25,8 +26,8 @@ class BurstTests(unittest.TestCase):
         w.desktop = Mock(simulate=False)
         w.queue = deque()
         w.before_chat = set()
-        w.candidates = deque(maxlen=32)
-        w.routing = w.answer = None
+        w.candidates = Candidates()
+        w.answer = None
         w.additions = {}
         w.revising = w.cancelling = False
         w.report = w.held = None
@@ -260,7 +261,7 @@ class BurstTests(unittest.TestCase):
         w.ingest("唉 你这次没说到点上", True)
         with patch("cli_anything.wechat.utils.ask.now", return_value=now()+2):
             w.route()
-        self.assertTrue(w.routing)
+        self.assertTrue(w.candidates.waiting)
         w.ingest("/stop", True)
-        self.assertFalse(w.routing or w.candidates or w.chat.until)
+        self.assertFalse(w.candidates or w.chat.until)
         self.assertEqual(len(self.events("discard")), 1)

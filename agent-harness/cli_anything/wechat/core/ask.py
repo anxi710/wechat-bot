@@ -13,6 +13,7 @@ import subprocess
 from .draft import drafting
 from .harness import HARNESS, PROVIDER, check_host
 from .group_log import GroupLog, HISTORY_LIMIT, group_tag, read_anchor
+from .intent import IntentBatch, MAX_BATCH, valid_labels
 from .identity import BOT_NAME, DISPLAY, HEADER
 from .memory import DailyMemory, atomic_write, digest, local_time, slot
 from .voice import farewell, greeting
@@ -40,7 +41,6 @@ MAX_PHOTOS = 9
 MAX_LINE = ALBUM_LIMIT*4//3+4096
 MAX_PENDING = 10
 MAX_DETAILS = 6
-MAX_BATCH = 32
 DETAIL = re.compile(r"(?:补充(?:一下|一句|说)?|更正|纠正|勘误|说错了|打错了|刚才说错|应该是|我说的(?:是|那个)|"
                     r"我的意思是|我是指|指的是|具体是|是这几(?:个|位)|就是这几(?:个|位)|还有这(?:个|张|些)|"
                     r"再加(?:上|个|一条)|漏了(?:个|一条)|对了还有|准确地说|改成|换成|不是.+?是|"
@@ -198,7 +198,7 @@ def classify(proc, context, parent, lines, cancel):
             payload["lines"] = [s[:max(1,len(s)//2)] for s in payload["lines"]]
     try:
         labels = model_text(proc, cancel, Request(body.decode(), "intent", now()+24))
-        if len(labels) == len(lines) and set(labels) <= set("-QD"):
+        if valid_labels(labels, len(lines)):
             return labels
     except Refused:
         pass
@@ -441,7 +441,7 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
     del start
     sent = skipped = 0
     calls, pending, routes = deque(), {}, deque()
-    batch_rows, decision, picks = None, None, {}
+    intents = IntentBatch(parse)
     session = {}
     detail = connection + f"近 6 小时可用 {len(memory.context(local_time())[0])} 条原文"
     status(ready, sent, skipped, detail)
@@ -460,60 +460,28 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
                     ready = "就绪" if data["awake"] else "待唤醒"
                     recovery.chat(data["awake"])
                     session = {}
-                if decision:
-                    abandon.set()
-                batch_rows = decision = None
-                picks.clear()
+                intents.discard()
             elif kind == "route":
-                if (batch_rows is not None or ready != "就绪" or not isinstance(data.get("lines"), list)
-                        or not 1 <= len(data["lines"]) <= MAX_BATCH
-                        or not all(isinstance(row,list) and len(row) == 2
-                                   and all(isinstance(v,str) for v in row) for row in data["lines"])):
+                if ready != "就绪":
                     raise Refused("会话判断批次无效。")
-                batch_rows = data["lines"]
-                history, memories = memory.context(local_time())
-                picks.clear()
-                end = len(history)
-                for key, text in reversed(batch_rows):
-                    question = parse(text, natural=True)
-                    if (not question or parse(text) or not re.fullmatch("[0-9a-f]{32}", key)
-                            or key in pending or key in picks):
-                        raise Refused("候选消息格式不符。")
-                    while end and history[end-1] != text:
-                        end -= 1
-                    if not end:
-                        break
-                    end -= 1
-                    # Keep one snapshot until the guest confirms which questions are still live.
-                    picks[key] = (question, text, history, end, memories)
-                abandon = Event()
-                if len(picks) == len(batch_rows) and admitted(routes):
+                context = intents.begin(data.get("lines"), pending, *memory.context(local_time()))
+                if context is not None and admitted(routes):
                     parent = pending.get(data["parent"], ("",))[0]
-                    context = history[max(0, end-12):end]
                     previous = session.get("answer")
                     if previous and context.count(previous) == 1:
                         context[context.index(previous)] = f"{DISPLAY} 上次已确认的回答：" + previous
-                    decision = model.submit(classify, proc, context, parent,
-                                            [t for _,t in batch_rows], abandon)
+                    intents.submit(model, classify, proc, context, parent)
                     if not pending:
                         status("判断是否需要接话", sent, skipped, detail)
             elif kind == "labels":
-                if batch_rows is None:
-                    raise Refused("没有待判断的会话。")
-                if decision and not decision.done():
-                    send(proc.stdin, labels=None)
-                    continue
-                labels = decision.result() if decision else "-" * len(batch_rows)
-                picks = {k: picks[k] for (k,_), label in zip(batch_rows, labels) if label == "Q"}
-                batch_rows = decision = None
+                labels = intents.labels()
                 send(proc.stdin, labels=labels)
-                if not pending:
+                if labels is not None and not pending:
                     status(ready, sent, skipped, detail)
             elif kind == "selected":
-                if (batch_rows is not None or key not in picks or key in pending
-                        or len(pending) >= MAX_PENDING or ready != "就绪"):
+                if key in pending or len(pending) >= MAX_PENDING or ready != "就绪":
                     raise Refused("待接话的消息已变化。")
-                question, text, snapshot, end, notes = picks.pop(key)
+                question, text, snapshot, end, notes = intents.select(key)
                 pending[key] = (question, prior(text, snapshot, end), notes, False, True, session)
             elif kind == "cancel":
                 if running is not None and data["id"] == running:

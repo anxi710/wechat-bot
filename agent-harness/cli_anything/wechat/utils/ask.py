@@ -13,10 +13,11 @@ from types import SimpleNamespace
 
 from PyQt6.QtCore import QCoreApplication, QEventLoop, QTimer
 
-from ..core.ask import (ChatWindow, HELP, HELP_TEXT, MAX_BATCH, MAX_DETAILS, MAX_PENDING, RECALL, STATUS, STOP, WAKE,
+from ..core.ask import (ChatWindow, HELP, HELP_TEXT, MAX_DETAILS, MAX_PENDING, RECALL, STATUS, STOP, WAKE,
                         farewell, greeting, parse, read, reply, send, status_reply, supplement)
 from ..core.group_log import CONTEXT, HISTORY_LIMIT, group_tag, read_anchor, recordable
 from ..core.identity import BOT_NAME
+from ..core.intent import Candidates, can_follow
 from ..core.request import LIMIT, Refused, checked, now
 from . import wechat_backend as ui
 from .private_x11 import PrivateDesktop, click_once, fit_history, server_pid, target_point, x
@@ -155,9 +156,9 @@ class AskWatch(Watch):
                          False, False, None, sys.stderr, desktop)
         self.queue = deque()
         self.before_chat = set()
-        self.candidates = deque(maxlen=MAX_BATCH)
+        self.candidates = Candidates()
         self.additions = {}
-        self.routing = self.held = None
+        self.held = None
         self.active = self.answer = None
         self.revising = self.cancelling = False
         self.report = None
@@ -387,27 +388,15 @@ class AskWatch(Watch):
         return True
 
     def forget_candidates(self):
-        self.candidates.clear()
-        if self.routing:
+        if self.candidates.discard():
             emit_event("discard")
-            self.routing = None
 
     def route(self):
-        if not self.routing:
-            rows = list(self.candidates)
-            if not rows:
-                return False
-            if now()-rows[-1][2] < .75 and now()-rows[0][2] < 2:
-                return True
-            # A later explicit question starts its own batch of possible additions.
-            stop = min((pos for pos, *_ in self.queue if pos > rows[0][0]), default=self.sequence+1)
-            rows = [self.candidates.popleft() for row in rows if row[0] < stop]
-            _, parent = max(((pos, key) for pos, text, at, key in self.queue
-                             if 0 < rows[0][0]-pos <= 12 and rows[0][2]-at <= 25
-                             and key not in self.before_chat and parse(text, natural=True)), default=(0, None))
-            self.routing = (rows, parent)
-            emit_event("route", parent=parent, lines=[(k,t) for _,t,_,k in rows])
-            return True
+        if not self.candidates.waiting:
+            batch = self.candidates.begin(self.queue, self.before_chat, now(), parse)
+            if batch:
+                emit_event("route", **batch)
+            return bool(self.candidates)
         # The completed answer can arrive just before the requested labels. Avoid read-ahead.
         emit_event("labels")
         result = read(sys.stdin.buffer.raw)
@@ -419,11 +408,8 @@ class AskWatch(Watch):
         labels = result["labels"]
         if labels is None:
             return True
-        rows, parent = self.routing
-        self.routing = None
-        if not isinstance(labels, str) or len(labels) != len(rows) or set(labels)-set("QD-"):
-            raise Refused("无法核对接话判断。")
-        for row, label in zip(rows, labels):
+        parent, decisions = self.candidates.finish(labels)
+        for row, label in decisions:
             pos, text, at, key = row
             if label == "Q":
                 parent = None
@@ -445,8 +431,9 @@ class AskWatch(Watch):
         if not row or target in self.before_chat:
             return False
         position, original, received, key = row
-        if (not original or not (question := parse(original, natural=True)) or instant-received > 25
-                or not 0 < seq-position <= 12 or (key == self.active and (self.clicked or self.wrote or self.cancelling))):
+        if (not original or not (question := parse(original, natural=True))
+                or not can_follow(seq - position, instant - received)
+                or (key == self.active and (self.clicked or self.wrote or self.cancelling))):
             return False
         photo = text in PHOTOS and (QUESTION.search(question) or question == "/ask")
         if not photo and not relation and not supplement(text):
@@ -580,7 +567,7 @@ class AskWatch(Watch):
             self.complete(False)
 
     def step(self):
-        fast = self.report or self.queue or self.routing or self.candidates or now() < self.fast_until
+        fast = self.report or self.queue or self.candidates or now() < self.fast_until
         interval = 180 if fast else 450 if self.chat.until else 900
         next_poll = now() + interval / 1000
         self.timer.start(interval)
@@ -624,14 +611,13 @@ class AskWatch(Watch):
             busy = bool(self.active)
             waiting = sum(bool(parse(row[1], natural=True)) for row in self.queue) - int(busy)
             return self.write(reply(status_reply(self.chat.until, waiting, busy, self.connected)))
-        if not self.report and self.chat.until and (self.candidates or self.routing):
+        if not self.report and self.chat.until and self.candidates:
             # Explicit commands keep their priority even in a burst of unrelated messages.
             pending = self.route()
             if (pending and self.answer is not None and self.active not in self.before_chat
-                    and parse(self.queue[0][1], natural=True)):
-                if ((self.routing and self.routing[1] == self.active)
-                        or (self.candidates and self.sequence-self.queue[0][0] <= 12)):
-                    return
+                    and parse(self.queue[0][1], natural=True)
+                    and self.candidates.blocks(self.active, self.sequence - self.queue[0][0])):
+                return
         if self.answer is not None:
             if self.cancelling or not self.source():
                 return self.complete(False)
