@@ -81,26 +81,36 @@ class ChatSession:
     def __init__(self, awake):
         self.awake = bool(awake)
         self.topic = ""
-        self._draft = self._answer = None
+        self._draft = self._answer = self._question = None
+        self._expires = 0
 
     @property
     def status(self):
         return "就绪" if self.awake else "待唤醒"
 
-    def for_question(self):
-        return self if self.awake else ChatSession(False)
+    def standby_topic(self, history):
+        # Take the snapshot on arrival, before a queued answer can change the subject.
+        if (self.awake or not self.topic or now() >= self._expires or len(history) < 2
+                or history[-1] != self._answer or parse(history[-2], standby=True) != self._question):
+            return ""
+        return self.topic if self.mark_answer(history) else ""
 
-    def stage(self, key, answer, searched):
-        self._draft = key, answer, searched
+    def stage(self, key, answer, searched, question=None):
+        self._draft = key, answer, searched, question
 
     def confirm(self, key):
         # Only a matching echo can make a draft available to follow-up questions.
         if self._draft and self._draft[0] == key and self._draft[1]:
-            _, self._answer, searched = self._draft
+            _, self._answer, searched, self._question = self._draft
             self._draft = None
+            if not self.awake:
+                self.topic = ""
+                self._expires = now() + CHAT_SECONDS
             if searched:
                 self.topic = searched[-1]
 
     def mark_answer(self, context):
         if self._answer and context.count(self._answer) == 1:
             context[context.index(self._answer)] = f"{DISPLAY} 上次已确认的回答：" + self._answer
+            return True
+        return False

@@ -109,7 +109,7 @@ def generate(text, process, history, photos=(), memories=(), cancel=None, detail
         return reply(draft)
     query = public_query(draft, text, details, local_time().date(), public_topic)
     if not query:
-        return "想查哪个公开主题？给我几个关键词就好，别带个人信息。"
+        return "请补充要查的公开名称和条件，别带个人信息。"
     leads = supplemental(query)
     if leads:
         query["leads"] = leads
@@ -125,11 +125,12 @@ def deliver(proc, key, question, limited, photos, cancel, details):
         try:
             answer = generate(question.text, proc, question.history, photos, question.memories, cancel, details,
                               question.recovered, inferred=question.inferred,
-                              public_topic=session.topic, on_search=searched.append)
+                              public_topic=session.topic if session.awake else question.standby_topic,
+                              on_search=searched.append)
         except Refused:
             pass
     if proc.poll() is None:
-        session.stage(key, answer, searched)
+        session.stage(key, answer, searched, question.text)
         send(proc.stdin, id=key, answer=answer)
 
 
