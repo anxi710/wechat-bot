@@ -153,6 +153,65 @@ class GroupMemoryTests(unittest.TestCase):
                 reconnect(child, self.log, ["甲", "乙", "丙"])
         self.assertEqual([r["text"] for r in self.mem.raw()], ["甲", "乙"])
 
+    def test_interleaved_append_and_repeated_commit_preserve_every_row(self):
+        with patch("cli_anything.wechat.core.group_log.datetime") as clock:
+            clock.now.return_value = self.time
+            self.log.sync(["甲", "乙"])
+            self.log.defer()
+            self.log.append("丙")
+            stale = self.log.pending()
+            self.log.append("丁")
+            self.assertFalse(self.log.repair(stale, ["不可写"], []))
+            self.assertEqual(self.mem.context(self.time)[0], list("甲乙丙丁"))
+            marker = self.log.gap.read_bytes()
+            original = self.log.path.read_bytes().splitlines(keepends=True)
+            gap = self.log.pending()
+            self.assertEqual((gap.before, gap.after), (list("甲乙"), list("丙丁")))
+            self.assertTrue(self.log.repair(gap, ["重", "重"], []))
+            self.assertFalse(self.log.repair(gap, ["重", "重"], []))
+            self.assertEqual(self.mem.context(self.time)[0], list("甲乙重重丙丁"))
+            current = self.log.path.read_bytes().splitlines(keepends=True)
+            self.assertEqual(current[:2]+current[4:], original)
+            # A crash can leave the marker behind after the replacement reached disk.
+            self.log.gap.write_bytes(marker)
+            self.log.gap.chmod(0o600)
+            child = Mock(stdout=io.BytesIO(), stdin=io.BytesIO())
+            send(child.stdout, event="restored")
+            child.stdout.seek(0)
+            self.assertEqual(reconnect(child, self.log, list("甲乙重重丙丁"))[1], [])
+            self.assertFalse(self.log.gap.exists())
+            self.assertEqual(self.log.path.read_bytes().splitlines(keepends=True), current)
+
+    def test_trimmed_prefix_preserves_cut_and_expired_anchor_cannot_move_it(self):
+        self.put(self.time-timedelta(days=5), "已到清理期")
+        self.put(self.time, "甲")
+        self.put(self.time, "乙")
+        self.log.reload()
+        self.log.defer()
+        self.put(self.time+timedelta(days=2), "丙")
+        self.put(self.time+timedelta(days=2), "丁")
+        self.mem.maintain(self.time, self.proc)
+        gap = self.log.pending()
+        self.assertEqual((gap.cut, gap.before, gap.after), (2, list("甲乙"), list("丙丁")))
+        self.mem.maintain(self.time+timedelta(days=4), self.proc)
+        self.assertIsNone(self.log.pending())
+        self.assertEqual([r["text"] for r in self.mem.raw()], ["丙", "丁"])
+
+    def test_corrupt_or_foreign_marker_cannot_replace_the_log(self):
+        self.log.sync(["甲", "乙"])
+        self.log.defer()
+        gap = self.log.pending()
+        other = GroupLog("desktop", "d"*64)
+        other.sync(["甲", "乙"])
+        other.defer()
+        self.log.gap.write_bytes(other.gap.read_bytes())
+        self.assertIsNone(self.log.pending())
+        self.assertFalse(self.log.repair(gap, ["错误"], []))
+        self.log.gap.write_bytes(b"{")
+        self.assertIsNone(self.log.pending())
+        self.log.append("丙")
+        self.assertEqual([r["text"] for r in self.mem.raw()], ["甲", "乙", "丙"])
+
     def test_resume_only_verified_questions_from_interrupted_chat(self):
         self.log.sync(["甲","乙"])
         gap = ["Image", "/ask 给你了", "/ask 是这几个人 @甲\u2005@乙", "/ask 掉线了？"]

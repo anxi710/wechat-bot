@@ -32,6 +32,8 @@ class BurstTests(unittest.TestCase):
         w.report = LocalReport()
         w.held = None
         w.connected = True
+        w.checking = False
+        w.rechecks = 0
         w.sequence = w.since_sync = 0
         w.fast_until = 0
         w.clicked = w.wrote = w.dirty = False
@@ -92,6 +94,89 @@ class BurstTests(unittest.TestCase):
             self.assertTrue(w.refresh())
         self.assertEqual(len(self.events("sync")), 1)
         self.assertFalse(self.events("chat") or w.tasks.rows or w.chat.until)
+
+    def test_idle_only_backoff_does_not_reenter_or_keep_paging(self):
+        w = self.w
+        w.app, w.title = Mock(), "合成群 (3)"
+        w.desktop.anchor = {"pid": 42}
+        w.items = items(["早", "上", "好"])
+        w.connected, w.retry_at = False, 10
+        with (patch("cli_anything.wechat.utils.ask.now") as clock,
+              patch("cli_anything.wechat.utils.ask.check_history", side_effect=lambda *a, **k: w.step()) as check):
+            clock.return_value = 9
+            w.recheck()
+            clock.return_value = 10
+            w.report.queue(1, "@hermes /status", 10)
+            w.recheck()
+            w.report.finish()
+            w.chat.wake(10)
+            w.recheck()
+            w.chat.update(0)
+            w.tasks.append((1, "/ask 稍后", 10, "k"))
+            w.recheck()
+            w.tasks.finish()
+            check.assert_not_called()
+            for instant, count in ((10, 1), (39, 1), (40, 2), (129, 2), (130, 3), (900, 3)):
+                clock.return_value = instant
+                w.recheck()
+                self.assertEqual(check.call_count, count)
+        self.assertEqual(len(self.events("recheck")), 3)
+        self.assertFalse(self.events("line") or self.events("ask") or w.checking)
+
+    def test_short_retry_restores_after_interrupted_scroll_and_rejects_replay(self):
+        w = self.w
+        w.connected = False
+        w.snapshot = Mock(return_value=items(["早", "上", "好"]))
+        for plan in ({"connected": False}, {"connected": True, "resume": ["/ask 旧问题"]}):
+            pages = Mock(first=0, rows=w.snapshot())
+            pages.older.side_effect = Refused("重叠不唯一")
+            stream = io.BytesIO()
+            send(stream, history="older")
+            send(stream, history="done")
+            send(stream, **plan)
+            stream.seek(0)
+            with patch("cli_anything.wechat.utils.recovery.Pages", return_value=pages):
+                if "resume" in plan:
+                    with self.assertRaisesRegex(Refused, "不能交接"):
+                        check_history(w, stream, emit_event, retry=True)
+                else:
+                    check_history(w, stream, emit_event, retry=True)
+            self.assertEqual(pages.stride, 2)
+            pages.restore.assert_called_once()
+            self.assertEqual(self.events("older")[-1], dict(event="older", rows=[], end=True))
+            self.assertFalse(w.connected or w.tasks.rows or self.events("resume"))
+
+    def test_retry_leaves_arrivals_during_restore_for_one_live_refresh(self):
+        w = self.w
+        w.connected = False
+        w.snapshot = Mock(return_value=items(["早", "上", "好", "新消息"]))
+        stream = io.BytesIO()
+        send(stream, history="done")
+        send(stream, connected=True)
+        stream.seek(0)
+        check_history(w, stream, emit_event, retry=True)
+        self.assertTrue(w.connected)
+        self.assertFalse(self.events("line") or self.events("resume"))
+        self.assertTrue(w.refresh())
+        self.assertTrue(w.refresh())
+        self.assertEqual([e["text"] for e in self.events("line")], ["新消息"])
+
+    def test_arrival_before_first_scroll_defers_without_losing_the_live_row(self):
+        w = self.w
+        w.connected = False
+        w.snapshot = Mock(return_value=items(["早", "上", "好", "新行"]))
+        stream = io.BytesIO()
+        send(stream, history="older")
+        send(stream, history="done")
+        send(stream, connected=False)
+        stream.seek(0)
+        pages = Mock(rows=w.snapshot())
+        with patch("cli_anything.wechat.utils.recovery.Pages", return_value=pages):
+            check_history(w, stream, emit_event, retry=True)
+        pages.older.assert_not_called()
+        self.assertEqual(self.events("older"), [dict(event="older", rows=[], end=True)])
+        self.assertTrue(w.refresh())
+        self.assertEqual([e["text"] for e in self.events("line")], ["新行"])
 
     def test_standby_resume_requires_confirmed_offsets_after_restoring_the_view(self):
         w = self.w

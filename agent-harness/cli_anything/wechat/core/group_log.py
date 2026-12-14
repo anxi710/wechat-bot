@@ -1,5 +1,6 @@
 """Private text history for one verified group."""
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -9,6 +10,7 @@ import re
 import stat
 import threading
 
+from .memory import atomic_write
 from .request import LIMIT, Refused, checked, packet, revision
 
 CONTEXT = 18
@@ -55,6 +57,25 @@ def recordable(text):
         return None
 
 
+def make_entries(rows, source):
+    records = [dict(observed_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                    source=source, text=checked(text)) for text in rows]
+    if source == "recovered":
+        # Identical questions can arrive in the same second before either has a request ID.
+        for record in records:
+            record["row_id"] = os.urandom(16).hex()
+    return records
+
+
+@dataclass(frozen=True, repr=False)
+class HistoryGap:
+    version: tuple
+    marker: tuple
+    cut: int
+    before: list
+    after: list
+
+
 class GroupLog:
     def __init__(self, container, binding):
         if not re.fullmatch("[0-9a-f]{64}", binding):
@@ -66,6 +87,7 @@ class GroupLog:
             raise Refused("记录目录必须为本人私有目录。")
         tag = group_tag(container, binding)
         self.path = root / f"group-{tag}.jsonl"
+        self.gap = self.path.with_suffix(".gap")
         self.lock = threading.RLock()
         self.version = self.window = None
         self.reload()
@@ -98,27 +120,25 @@ class GroupLog:
     def _append(self, rows, source, request_id=None):
         if not rows:
             return
-        entries = [dict(observed_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-                        source=source, text=checked(text)) for text in rows]
-        if source == "recovered":
-            # Two identical questions can arrive in the same second, before either has a request ID.
-            for entry in entries:
-                entry["row_id"] = os.urandom(16).hex()
+        records = make_entries(rows, source)
         if request_id:
-            entries[0]["request_id"] = request_id
+            records[0]["request_id"] = request_id
         with self.lock, self.open() as file:
-            end = self.version[2] + file.write(b"\n".join(map(packet, entries)) + b"\n")
+            end = self.version[2] + file.write(b"\n".join(map(packet, records)) + b"\n")
             file.flush()
             info = os.fstat(file.fileno())
             if end != info.st_size:
                 self.window = None
             self.version = revision(info)
             self.recent.extend(rows)
-        return entries[0]
+        return records[0]
 
     def boundary(self, rows):
         if self.recent:
             return continuation(self.recent, rows)
+        return self.expired_boundary(rows)
+
+    def expired_boundary(self, rows):
         path = self.path.with_suffix(".tail")
         if not path.exists():
             return None if any(self.path.with_suffix(".days").glob("????-??-??.json")) else 0
@@ -138,6 +158,64 @@ class GroupLog:
         self._append(rows[boundary:], "recovered")
         return len(rows)-boundary
 
+    def defer(self):
+        """Locate the original cut after appends and retention, without copying chat text."""
+        with self.lock, self.open() as file:
+            if self.gap.exists():
+                return
+            file.seek(0)
+            at = self.tail(1)[0]["observed_at"] if self.recent else None
+            ordinal = sum(json.loads(line)["observed_at"] == at for line in file) if at else 0
+            atomic_write(self.gap, packet(dict(group=self.path.stem, at=at, ordinal=ordinal)))
+
+    def pending(self):
+        with self.lock, self.open() as file:
+            try:
+                info = self.gap.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_mode & 0o077 or info.st_nlink != 1):
+                    return None
+                mark = json.loads(self.gap.read_bytes())
+                at, ordinal = mark["at"], mark["ordinal"]
+                if (mark["group"] != self.path.stem or type(ordinal) is not int
+                        or not (at is None and ordinal == 0 or isinstance(at, str) and ordinal > 0)):
+                    return None
+            except (OSError, KeyError, TypeError, ValueError):
+                return None
+            file.seek(0)
+            before, after = deque(maxlen=CONTEXT), []
+            cut = 0
+            for line in file:
+                row = json.loads(line)
+                if ordinal:
+                    # Retention removes whole time slots, never part of a single second.
+                    ordinal -= row["observed_at"] == at
+                    cut += 1
+                    before.append(row["text"])
+                else:
+                    after.append(row["text"])
+                if len(after) >= HISTORY_LIMIT:
+                    return None
+            if not ordinal:
+                return HistoryGap(self.version, revision(info), cut, list(before), after)
+
+    def repair(self, gap, missing, newer):
+        with self.lock, self.open() as file:
+            if (gap.version != self.version or not self.gap.exists()
+                    or revision(self.gap.lstat()) != gap.marker):
+                return False
+            if missing or newer:
+                file.seek(0)
+                lines = file.readlines()
+                lines[gap.cut:gap.cut] = [packet(row)+b"\n" for row in make_entries(missing, "recovered")]
+                lines.extend(packet(row)+b"\n" for row in make_entries(newer, "recovered"))
+                if revision(self.path.lstat()) != gap.version:
+                    return False
+                atomic_write(self.path, b"".join(lines))
+                self.reload()
+            self.gap.unlink()
+            return True
+
     def sync(self, rows):
         """Startup and redraw batches are history, never instructions."""
         if not isinstance(rows, list) or len(rows) > CONTEXT:
@@ -145,7 +223,7 @@ class GroupLog:
         latest = [checked(row) for row in rows]
         with self.lock:
             old = list(self.recent)
-            if not latest or any(latest == old[i:i+len(latest)] for i in range(len(old))):
+            if self.gap.exists() or not latest or any(latest == old[i:i+len(latest)] for i in range(len(old))):
                 return
             if not old and any(self.path.with_suffix(".days").glob("????-??-??.json")):
                 # An idle chat can still show messages already removed by retention.

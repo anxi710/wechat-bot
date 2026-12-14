@@ -17,7 +17,7 @@ from .jobs import AnswerJobs, Question
 from .memory import DailyMemory, local_time, slot
 from .protocol import (HELP, STATUS, WAKE, checked_details, checked_photos, parse,
                        parse_numbered_question, read, read_ready, reply, send, supplement)
-from .recovery import Recovery
+from .recovery import RETRY_DELAYS, Recovery, reconnect
 from .voice import HELP_TEXT, farewell, greeting, status_reply
 from .web import public_query, sourced_reply, supplemental
 from .request import LIMIT, Refused, Request, checked, encode_json, now, packet
@@ -149,15 +149,30 @@ class HostEvents:
 
     def start(self, ready):
         awake = ready["awake"]
+        self.binding = ready["binding"] if ready["history"] else None
+        self.rechecks = 0
         if ready["history"]:
             self.connection, awake = self.recovery.restore(self.proc, self.log, ready["baseline"], awake)
         else:
             self.connection = ""
             self.log.sync(ready["baseline"])
         self.session = ChatSession(awake)
+        self.report_history()
+        self.schedule_maintenance(local_time())
+
+    def report_history(self):
         self.detail = self.connection + f"近 6 小时可用 {len(self.memory.context(local_time())[0])} 条原文"
         self.report(self.session.status)
-        self.schedule_maintenance(local_time())
+
+    def recheck(self, data):
+        if (not self.binding or data.get("binding") != self.binding or self.session.awake
+                or self.jobs.pending_ids or self.rechecks >= len(RETRY_DELAYS) or not self.log.gap.exists()):
+            raise Refused("无法确认空闲原群历史复核。")
+        self.rechecks += 1
+        detail, _ = reconnect(self.proc, self.log, data.get("baseline"))
+        send(self.proc.stdin, connected=not self.log.gap.exists())
+        self.connection = f"{detail} · 复核 {self.rechecks}/{len(RETRY_DELAYS)} · "
+        self.report_history()
 
     def schedule_maintenance(self, instant):
         self.period = slot(instant)
@@ -267,6 +282,8 @@ class HostEvents:
                 self.recovery.resumed()
             case "tick":
                 self.tick()
+            case "recheck":
+                self.recheck(data)
             case "line" | "resume":
                 self.record_message(data, key)
             case "ask":

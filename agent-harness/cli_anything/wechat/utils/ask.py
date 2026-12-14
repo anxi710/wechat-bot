@@ -17,6 +17,7 @@ from ..core.group_log import CONTEXT, HISTORY_LIMIT, group_tag, read_anchor, rec
 from ..core.identity import BOT_NAME
 from ..core.intent import Candidates
 from ..core.protocol import HELP, PHOTOS, RECALL, STATUS, STOP, WAKE, parse, read, send
+from ..core.recovery import RETRY_DELAYS
 from ..core.request import LIMIT, Refused, checked, now
 from ..core.voice import farewell, greeting
 from . import wechat_backend as ui
@@ -157,6 +158,8 @@ class AskWatch(Watch):
         self.held = None
         self.report = LocalReport()
         self.connected = True
+        self.rechecks = 0
+        self.checking = False
         self.chat = ChatWindow(None if desktop.simulate else desktop.root/"ask.until")
         self.sequence = self.since_sync = 0
         self.echo = False
@@ -222,7 +225,7 @@ class AskWatch(Watch):
             return None
         if now() - self.rebuilding[1] < .6:
             return None
-        if not self.desktop.simulate and len(set(self.rows)) >= 2:
+        if self.connected and not self.desktop.simulate and len(set(self.rows)) >= 2:
             recovered = backfill(self, current)
             if self.visible(self.snapshot()) != current:
                 self.rebuilding = None
@@ -412,7 +415,25 @@ class AskWatch(Watch):
         except CancelWrite:
             self.complete(False)
 
+    def recheck(self):
+        if (self.connected or self.checking or self.rechecks >= len(RETRY_DELAYS) or now() < self.retry_at
+                or self.chat.awake or self.tasks.rows or self.report.row or self.candidates
+                or self.wrote or self.clicked or self.held is not None or now() < self.fast_until):
+            return
+        self.rechecks += 1
+        self.checking = True
+        try:
+            emit_event("recheck", binding=fingerprint(self.app, self.title, self.desktop.anchor),
+                       baseline=self.readable(self.items, HISTORY_LIMIT))
+            check_history(self, sys.stdin.buffer, emit_event, retry=True)
+            if self.rechecks < len(RETRY_DELAYS):
+                self.retry_at = now() + RETRY_DELAYS[self.rechecks]
+        finally:
+            self.checking = False
+
     def step(self):
+        if self.checking:
+            return
         tasks = self.tasks
         fast = self.report.row or tasks.rows or self.candidates or now() < self.fast_until
         interval = 180 if fast else 450 if self.chat.awake else 900
@@ -444,6 +465,7 @@ class AskWatch(Watch):
                 return self.complete(False)
         if not stable:
             return
+        self.recheck()
         if self.report.row and not tasks.cancelling:
             self.report.begin()
             if not self.source():

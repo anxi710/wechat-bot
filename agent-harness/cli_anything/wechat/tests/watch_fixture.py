@@ -402,6 +402,9 @@ def exercise():
     proc = None
     terminals = []
     if private == "ask":
+        from cli_anything.wechat.core.group_log import GroupLog
+        from cli_anything.wechat.utils.ask import fingerprint
+
         def launch(blank=False, seconds=300):
             nonlocal proc
             tell("embedded")
@@ -415,6 +418,8 @@ from cli_anything.wechat.core.ask import bridge
 from cli_anything.wechat.core.request import Refused
 with subprocess.Popen([sys.executable, "-B", "-c",
     "import cli_anything.wechat.core.chat as c; c.CHAT_SECONDS=" + sys.argv[1] +
+    "; import cli_anything.wechat.core.recovery as r; r.RETRY_DELAYS=(3, 5, 10)" +
+    "; from cli_anything.wechat.utils.photo import Pages; Pages.older=lambda self: False" +
     "; from cli_anything.wechat.utils.ask import guest; raise SystemExit(guest(True))"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE) as watcher:
     try:
@@ -437,7 +442,28 @@ with subprocess.Popen([sys.executable, "-B", "-c",
         marker = home / "fixed-reply.attempted"
         marker.touch()
         try:
+            log = GroupLog("fixture", fingerprint(None, TITLE, {"pid": child.pid}))
+            log.sync(["旧消息甲", "旧消息乙"])
             launch()
+            assert log.gap.exists()
+            live = ["后来甲", "后来乙"]
+            for text in live:
+                tell("reject " + json.dumps(text))
+            for _ in range(40):
+                if [r["text"] for r in log.tail(2)] == live:
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("waiting for live rows")
+            tell("redraw")
+            for text in live:
+                tell("reject " + json.dumps(text))
+            assert read(proc) == "已重新核对原群，等待新指令 0 0"
+            assert read(proc) == "待唤醒 0 0"
+            assert not log.gap.exists() and not (home / "invoked").exists()
+            assert [r["text"] for r in log.tail(10)] == ["旧消息甲", "旧消息乙", "@hermes /ask 6*7"] + live
+            assert not select.select([child.stdout], [], [], .1)[0]
+            print("Private history: delayed sync, live rows and no replay OK", flush=True)
             for text in ("你好", "/ask 6*7", "/chat", "> @hermes /chat", "接着说",
                          "刚刚的 /ask", "/askx", "> /ask 6*7", "@hermes /问 测试",
                          "@hermes /askx", "@hermes /ask\n引用", "> @hermes /ask"):

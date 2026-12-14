@@ -9,13 +9,49 @@ from .protocol import STOP, WAKE, parse, read, send, supplement
 from .request import Refused, checked, packet
 
 
+RETRY_DELAYS = (10, 30, 90)
+
+
+def unique_start(rows, anchor):
+    if len(set(anchor)) < 2:
+        return None
+    hits = [i for i in range(len(rows)-len(anchor)+1) if rows[i:i+len(anchor)] == anchor]
+    return hits[0] if len(hits) == 1 else None
+
+
+def late_join(log, gap, rows):
+    if gap.before:
+        start = unique_start(rows, gap.before)
+        if start is None:
+            return None
+        left = start + len(gap.before)
+    else:
+        left = log.expired_boundary(rows)
+        if not left:
+            return None
+    if not gap.after:
+        return rows[left:], []
+    right = unique_start(rows, gap.after)
+    if right is None or right < left:
+        return None
+    return rows[left:right], rows[right+len(gap.after):]
+
+
 def reconnect(proc, log, baseline):
     if not isinstance(baseline, list) or len(baseline) > HISTORY_LIMIT:
         raise Refused("历史记录大小异常。")
     rows = [checked(text) for text in baseline]
-    boundary = log.boundary(rows)
+    pending = log.gap.exists()
+    gap = log.pending() if pending else None
+
+    def match():
+        if pending:
+            return late_join(log, gap, rows) if gap else None
+        return log.boundary(rows)
+
+    boundary = match()
     for _ in range(32):
-        if boundary is not None or len(rows) >= HISTORY_LIMIT:
+        if boundary is not None or len(rows) >= HISTORY_LIMIT or (pending and not gap):
             break
         send(proc.stdin, history="older")
         older = read(proc.stdout)
@@ -24,14 +60,20 @@ def reconnect(proc, log, baseline):
                 or len(chunk) > HISTORY_LIMIT or type(older.get("end")) is not bool):
             raise Refused("历史记录响应异常。")
         rows = ([checked(text) for text in chunk] + rows)[-HISTORY_LIMIT:]
-        boundary = log.boundary(rows)
+        boundary = match()
         if older["end"]:
             break
     send(proc.stdin, history="done")
     if read(proc.stdout) != {"event": "restored"}:
         raise Refused("未回到原群底部，未写入补读内容。")
-    if boundary is None:
+    if boundary is None or (pending and not log.repair(gap, *boundary)):
+        log.defer()
         return "历史未接续，保留原记录，未重放旧指令", None
+    if pending:
+        missing, newer = boundary
+        # A replay can only end at a known live row, never inside a late import.
+        eligible = [] if gap.after and log.tail(1)[0]["source"] == "live" else None
+        return f"历史已接续，补入 {len(missing)+len(newer)} 条，未重放旧指令", eligible
     count = log.recover(rows, boundary)
     if boundary == 0:
         return "已建立原群起点", []
@@ -107,6 +149,7 @@ class Recovery:
                 detail = "补答交接未能核对，未重放旧指令"
         self._interrupted = None
         plan = self.plan(log, missing, baseline, awake)
+        plan["connected"] = not log.gap.exists()
         send(proc.stdin, **plan)
         return detail + " · ", plan["awake"]
 

@@ -19,7 +19,7 @@ class RecoveryTransitions(unittest.TestCase):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(Path, "home", return_value=home))
         self.enterContext(patch.object(ask.DailyMemory, "maintain"))
-        self.enterContext(patch.object(ask, "generate", return_value="合成答复"))
+        self.generate = self.enterContext(patch.object(ask, "generate", return_value="合成答复"))
         self.checkpoint = home / "catchup"
 
     def connect(self, screen, *events, awake=False, older=False, output=None, error="监听已停止"):
@@ -154,3 +154,93 @@ class RecoveryTransitions(unittest.TestCase):
         self.assertEqual(self.connect(screen * 2, older=True),
                          {"connected": False, "awake": False, "resume": []})
         self.assertEqual(self.connect(screen), {"connected": True, "awake": False, "resume": []})
+
+    def test_failed_join_survives_live_tail_and_restart_without_replay(self):
+        self.connect(BASE)
+        missed = ["@hermes /chat", QUESTION, "重复", "重复"]
+        live = [f"新消息{i}" for i in range(24)]
+        events = [dict(event="line", text=text) for text in live]
+        self.assertFalse(self.connect(missed[-2:], *events, older=True)["connected"])
+        screen = BASE + missed + live
+        log = group_log.GroupLog("desktop", "c"*64)
+        for _ in range(2):
+            self.assertEqual(self.connect(screen), {"connected": True, "awake": False, "resume": []})
+            self.assertEqual([row["text"] for row in log.tail(100)], screen)
+            self.assertEqual([row["source"] for row in log.tail(len(live))], ["live"] * len(live))
+
+    def test_idle_retry_after_two_failures_only_repairs_history(self):
+        self.connect(BASE, FIRST)
+        missed = ["@hermes /chat", QUESTION, QUESTION, "/stop"]
+        live = [f"新行{i}" for i in range(22)]
+        retry = dict(event="recheck", binding="c"*64, baseline=live)
+        restored = dict(event="restored")
+        output = io.BytesIO()
+        plan = self.connect(missed[-2:], *(dict(event="line", text=t) for t in live),
+                            retry, dict(event="older", rows=[], end=True), restored,
+                            dict(event="sync", baseline=missed),
+                            retry, dict(event="older", rows=missed, end=False),
+                            dict(event="older", rows=BASE+[QUESTION], end=True), restored,
+                            dict(event="line", text="随后抵达"), output=output, older=True)
+        self.assertEqual(plan, {"connected": False, "awake": False, "resume": []})
+        plans = [p for p in map(json.loads, output.getvalue().splitlines()) if "connected" in p]
+        self.assertEqual(plans, [plan, {"connected": False}, {"connected": True}])
+        log = group_log.GroupLog("desktop", "c"*64)
+        records = log.tail(60)
+        self.assertEqual([row["text"] for row in records], BASE+[QUESTION]+missed+live+["随后抵达"])
+        self.assertEqual(records[2]["request_id"], FIRST["id"])
+        self.assertEqual(len({r["row_id"] for r in records[3:7]}), len(missed))
+        self.assertFalse(log.gap.exists() or self.checkpoint.exists())
+        self.generate.assert_not_called()
+
+    def test_missing_ambiguous_or_reversed_boundaries_leave_the_gap_open(self):
+        self.connect(BASE)
+        right = ["新甲", "新乙"]
+        self.connect(right, *(dict(event="line", text=t) for t in right), older=True)
+        log = group_log.GroupLog("desktop", "c"*64)
+        marker, original = log.gap.read_bytes(), log.path.read_bytes()
+        self.assertEqual(log.gap.stat().st_mode & 0o777, 0o600)
+        for text in BASE + right:
+            self.assertNotIn(text, marker.decode())
+        for history in (right, BASE, right + BASE, BASE * 2 + right, BASE + right * 2,
+                        BASE + ["新甲", "被替换", "新乙"]):
+            with self.subTest(history=history):
+                self.assertFalse(self.connect(history, older=True)["connected"])
+                self.assertEqual((log.gap.read_bytes(), log.path.read_bytes()), (marker, original))
+        self.assertTrue(self.connect(BASE + right)["connected"])
+        self.assertFalse(log.gap.exists())
+        self.assertEqual(log.path.read_bytes(), original)
+
+    def test_wrong_group_or_lost_restore_never_commits_a_retry(self):
+        self.connect(BASE)
+        live = ["后甲", "后乙"]
+        screen = BASE + [QUESTION] + live
+        self.connect(live, *(dict(event="line", text=t) for t in live), older=True)
+        log = group_log.GroupLog("desktop", "c"*64)
+        original = log.path.read_bytes()
+        self.connect(live, dict(event="recheck", binding="d"*64, baseline=screen),
+                     older=True, error="空闲原群")
+        self.connect(live, dict(event="recheck", binding="c"*64, baseline=screen),
+                     dict(event="window"), older=True, error="未回到原群底部")
+        self.assertTrue(log.gap.exists())
+        self.assertEqual(log.path.read_bytes(), original)
+        self.assertTrue(self.connect(screen)["connected"])
+        self.assertEqual([row["text"] for row in log.tail(10)], screen)
+        self.generate.assert_not_called()
+
+    def test_late_stop_and_old_supplement_never_enter_a_live_handoff(self):
+        self.connect(BASE)
+        live = ["@hermes /chat", "/ask 已经收到"]
+        self.connect(["待同步"], dict(event="chat", awake=True),
+                     dict(event="line", text=live[0]),
+                     dict(event="line", text=live[1], id="a"*32), older=True)
+        screen = BASE + [QUESTION] + live + ["/ask 补充一下细节", "/stop"]
+        self.assertEqual(self.connect(screen, awake=True), {"connected": True, "awake": False, "resume": []})
+        self.assertFalse(self.checkpoint.exists())
+        self.generate.assert_not_called()
+
+    def test_confirmed_live_single_after_gap_keeps_its_own_offset(self):
+        self.connect(BASE)
+        live = ["新消息", QUESTION]
+        self.connect(["待同步"], dict(event="line", text=live[0]), FIRST, older=True)
+        plan = self.connect(BASE + [QUESTION, "/stop"] + live)
+        self.assertEqual(plan, {"connected": True, "awake": False, "resume": [QUESTION], "singles": [1]})

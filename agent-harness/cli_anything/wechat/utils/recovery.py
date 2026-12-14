@@ -2,6 +2,7 @@
 from ..core.group_log import HISTORY_LIMIT
 from ..core.jobs import MAX_PENDING
 from ..core.protocol import STOP, parse, read
+from ..core.recovery import RETRY_DELAYS
 from ..core.request import Refused, now
 from .continuity import matched_end, overlap
 from .photo import Pages
@@ -13,7 +14,7 @@ def gap_boundary(old, extra, current):
     return matched_end(old, extra + current[:1], len(extra)+1)
 
 
-def check_history(watch, stream, emit):
+def check_history(watch, stream, emit, *, retry=False):
     pages = None
     try:
         while True:
@@ -24,8 +25,13 @@ def check_history(watch, stream, emit):
                 raise Refused("历史补读请求无效。")
             if pages is None:
                 pages = Pages(watch, startup=True)
+                if retry:
+                    # A large wheel movement can lose the overlap on a newly synced page.
+                    pages.stride = 2
                 if watch.visible(pages.rows) != watch.rows:
-                    raise Refused("历史补读前微信视图已变化。")
+                    # Check the changed view below and leave genuine arrivals for refresh().
+                    emit("older", rows=[], end=True)
+                    continue
             first = pages.first
             try:
                 while pages.first == first and pages.older():
@@ -42,6 +48,11 @@ def check_history(watch, stream, emit):
     watch.last = now()
     emit("restored")
     plan = read(stream)
+    if retry:
+        if set(plan) != {"connected"} or type(plan["connected"]) is not bool:
+            raise Refused("历史复核不能交接旧指令。")
+        watch.connected = plan["connected"]
+        return
     batch = plan.get("resume")
     singles = plan.pop("singles", None)
     if (set(plan) != {"resume", "awake", "connected"} or type(plan["awake"]) is not bool
@@ -50,6 +61,8 @@ def check_history(watch, stream, emit):
             or not isinstance(batch, list) or len(batch) > HISTORY_LIMIT):
         raise Refused("无法确认补答范围。")
     watch.connected = plan["connected"]
+    if not watch.connected:
+        watch.retry_at = now() + RETRY_DELAYS[0]
     if not plan["awake"]:
         watch.chat.update(0)
     if batch:
