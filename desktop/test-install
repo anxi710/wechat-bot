@@ -45,6 +45,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     harness = config / "harness"
     listener = home / "hermes-wechat.service"
     desktop = home / "hermes-wechat-desktop.service"
+    units = home / ".config/systemd/user"
+    enabled = units / "default.target.wants" / listener.name
     for pattern in ("LICENSE", "wx-ask", "wx-hermes", "agent-harness/cli_anything/wechat/*.py",
                     "agent-harness/cli_anything/wechat/core/*.py", "agent-harness/cli_anything/wechat/utils/*.py",
                     "desktop/*.sh", "desktop/*.py", "desktop/session/*.sh", "desktop/wx-desk", "desktop/hermes-wechat*"):
@@ -95,7 +97,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
             *) exit 83 ;;
         esac""",
         "systemd-analyze": 'test "$2" = verify',
-        "desktop-file-install": "exit 0",
+        "desktop-file-install": 'if test -x /usr/bin/desktop-file-install; then exec /usr/bin/desktop-file-install "$@"; fi',
         "vncviewer": "exit 84",
         "codex": "exit 85",
         "claude": "exit 86",
@@ -110,6 +112,13 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
         assert (proc.returncode == 0) == ok, (args, proc.returncode, proc.stdout, proc.stderr)
         assert title not in proc.stdout + proc.stderr
         return proc.stdout
+
+    def autostart(action):
+        # Exercise the actual symlinks in this temporary home without contacting a user manager.
+        subprocess.run(["/usr/bin/systemctl", "--user", "--no-reload", action, listener.name],
+                       env=env | dict(SYSTEMD_OFFLINE="1", SYSTEMD_UNIT_PATH=str(units),
+                                      DBUS_SESSION_BUS_ADDRESS="unix:path="+tmp+"/no-bus"),
+                       check=True, timeout=5, capture_output=True)
 
     def bind(answer="BIND", response=reply, *, rejected=False, claude=False):
         def attach():
@@ -158,6 +167,14 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     assert desk.samefile(app / "wx-desk") and paused.is_file()
     assert not listener.exists() and not desktop.exists()
     assert "systemctl --user enable" not in calls.read_text()
+    assert not (home/".config/autostart").exists()
+    assert sorted(p.name for p in units.iterdir()) == [desktop.name, listener.name]
+    if Path("/usr/bin/desktop-file-install").is_file():
+        menu = home / ".local/share/applications/hermes-wechat.desktop"
+        assert f'Exec="{app}/wx-desk" open' in menu.read_text()
+    if Path("/usr/bin/systemctl").is_file():
+        autostart("enable")
+        assert enabled.samefile(units/listener.name)
     assert run(desk, "name").strip() == "hermes"
     assert run(desk, "harness").strip() == "codex" and "codex" in run(desk, "status")
     no_bus.touch()
@@ -255,10 +272,15 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     run(desk, "stop")
     run(install)
     assert b"New release" in (app / "service.sh").read_bytes()
+    if Path("/usr/bin/systemctl").is_file():
+        assert [p for p in units.rglob("*") if p.is_symlink()] == [enabled]
+        autostart("disable")
+        assert not any(p.is_symlink() for p in units.rglob("*"))
+    assert not (home/".config/autostart").exists()
     assert paused.is_file() and json.loads((config / "ask.anchor").read_bytes()) == pin
     assert nickname.read_text().strip() == "小助理"
     assert run(desk, "harness").strip() == "claude"
     assert title not in calls.read_text()
     assert all(title.encode() not in path.read_bytes() for path in config.iterdir() if path.is_file())
     assert not any(line.startswith(("codex ", "claude ", "vncviewer ")) for line in calls.read_text().splitlines())
-print("Clean install, private binding, nickname, opt-in and upgrade guards OK")
+print("Clean install, menu, autostart enable/disable, private binding, nickname, opt-in and upgrade guards OK")

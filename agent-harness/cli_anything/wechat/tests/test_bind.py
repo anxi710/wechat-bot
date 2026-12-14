@@ -91,6 +91,64 @@ class BindTests(unittest.TestCase):
         self.invoke()
         self.window.assert_not_called()
 
+    def test_login_requires_an_actionable_prompt_on_the_private_client(self):
+        roles = self.ui.Role
+        root = self.ui.get_desktop.return_value
+        for parent, child in ((root, self.app), (self.app, self.frame)):
+            parent.get_child_count.return_value = 1
+            parent.get_child_at_index.return_value = child
+        self.frame.get_role.return_value = roles.FRAME
+        self.frame.get_name.return_value = "WeChat"
+        size = self.ui.Component.get_extents.return_value
+        size.width = 280
+
+        def probe(*labels, enabled=True, visible=True, rows=1):
+            nodes = []
+            for role, name in labels:
+                node = Mock()
+                node.get_role.return_value = role
+                node.get_name.return_value = name
+                node.get_child_count.return_value = rows
+                node.get_state_set.return_value.contains.side_effect = (
+                    lambda state: enabled if state == self.ui.StateType.ENABLED else visible)
+                nodes.append(node)
+            self.frame.get_child_count.return_value = len(nodes)
+            self.frame.get_child_at_index.side_effect = nodes.__getitem__
+            return ask.probe()
+
+        login = (roles.PUSH_BUTTON, "登录")
+        scan = (roles.LABEL, "Scan the QR code to log in")
+        with (patch.object(ask.ui, "OFFICIAL") as client, patch.object(ask, "PrivateDesktop") as desktop,
+              patch.object(ask, "AskWatch", side_effect=ask.Refused("no group"))):
+            self.assertEqual(probe((roles.PUSH_BUTTON, "Network proxy settings")), 14)
+            self.assertEqual(probe((roles.LABEL, "Network disconnected"), (roles.PUSH_BUTTON, "Scan again")), 14)
+            self.assertEqual(probe(login, (roles.LABEL, "网络连接失败")), 14)
+            self.assertEqual(probe((roles.LABEL, "正在登录")), 14)
+            for prompt in ("请在手机上确认登录", "Confirm in Weixin on your phone", "Scan to log in", "扫码登录"):
+                self.assertEqual(probe((roles.LABEL, prompt)), 10)
+            for caption in ("进入微信", "Enter Weixin", "Log In", "Log in to WeChat"):
+                self.assertEqual(probe((roles.PUSH_BUTTON, caption)), 10)
+            self.assertEqual(probe(scan, (roles.PUSH_BUTTON, "Network proxy settings")), 10)
+            self.assertEqual(probe(login), 10)
+            self.assertEqual(probe(login, enabled=False), 14)
+            self.assertEqual(probe(scan, visible=False), 14)
+            size.width = 1100
+            self.assertEqual(probe(login), 11)
+            self.assertEqual(probe((roles.LIST, "会话")), 15)
+            self.assertEqual(probe((roles.LIST, "会话"), rows=0), 11)
+            self.assertEqual(probe((roles.LIST, "其他列表")), 11)
+            size.width = 280
+            client.samefile.return_value = False
+            self.assertNotEqual(probe(login), 10)
+            client.samefile.return_value = True
+            desktop.side_effect = ask.Refused("unverified display")
+            self.assertEqual(probe(login), 1)
+            pending = self.home/".local/state/hermes/ask.pending"
+            pending.parent.mkdir(parents=True)
+            pending.touch()
+            self.assertEqual(probe(login), 12)
+        self.window.assert_not_called()
+
     def test_wrong_ambiguous_or_changed_target(self):
         self.header.get_name.return_value = "另一群 （12）"
         self.invoke()

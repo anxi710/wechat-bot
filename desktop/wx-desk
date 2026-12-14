@@ -166,7 +166,7 @@ case "$action" in
         printf '%s\n' '临时微信桌面已停止。'
         ;;
     open)
-        if podman exec "$id" test -f /tmp/xdg/desktop.standby && ! podman exec "$id" pgrep -x wechat >/dev/null; then
+        if [[ -z ${viewerroot:-} ]] && podman exec "$id" test -f /tmp/xdg/desktop.standby && ! podman exec "$id" pgrep -x wechat >/dev/null; then
             podman exec "$id" /bin/sh -c 'xrandr --output VNC-0 --mode 1600x1050'
             podman exec -d "$id" /bin/sh -ec 'export DBUS_SESSION_BUS_ADDRESS="$(cat /tmp/xdg/session.bus)" QT_SCALE_FACTOR=1.5; cd /opt/wechat; exec /opt/wechat/wechat >/tmp/client.log 2>&1'
         fi
@@ -177,6 +177,17 @@ case "$action" in
             export LD_LIBRARY_PATH="${viewerroot:-$runtime}/viewer/usr/lib64"
         fi
         export XDG_CONFIG_HOME="$runtime/viewerconf" XDG_STATE_HOME="$runtime/viewerstate" XDG_CACHE_HOME="$runtime/viewercache"
+        if [[ -n ${viewerroot:-} ]]; then
+            if [[ -n ${WX_LOGIN_VIEWER:-} ]]; then
+                [[ $WX_LOGIN_VIEWER == "$id" && ${XDG_SESSION_ID:-} == "$WX_LOGIN_SESSION" &&
+                   ${DISPLAY:-} =~ ^:[0-9]+(\.[0-9]+)?$ ]] || exit 1
+                timeout 3s xdpyinfo >/dev/null 2>&1 || exit 1
+                [[ ! -f $config/paused ]] || exit 1
+                systemd-notify --ready
+            fi
+            exec 9>"$runtime/viewer.lock"
+            flock -n 9 || exit 0
+        fi
         exec "$viewer" -SecurityTypes=None -AcceptClipboard=0 -SendClipboard=0 -SendPrimary=0 -SetPrimary=0 \
             -RemoteResize=0 -ReconnectOnError=0 -Shared=1 "$socket"
         ;;

@@ -2,6 +2,7 @@
 """Exercise local control paths without a desktop, user bus, client or network."""
 import os
 from pathlib import Path
+import select
 import shutil
 import socket
 import subprocess
@@ -25,7 +26,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     for path in (app, config, units, guest, runtime/"bridge"):
         path.mkdir(parents=True, mode=0o700)
     for name in ("service.sh", "wx-desk"):
-        shutil.copyfile(base/name, app/name)
+        shutil.copy(base/name, app/name)
     shutil.copyfile(base.parent/"agent-harness/cli_anything/wechat/core/identity.py", app/"identity.py")
     (units/"hermes-wechat.service").touch()
     display.bind(str(runtime/"bridge/desktop.sock"))
@@ -46,19 +47,52 @@ print("one listener", os.environ["WX_BOT_NAME"], os.environ["WX_HARNESS"])
         "systemctl": """case "$*" in
           *hermes-wechat-ask.service) exit "${LEGACY:-3}" ;;
           *is-active*hermes-wechat.service) echo "${STATE:-active}"; exit "${CODE:-0}" ;;
+          *is-active*graphical-session.target) test -f "$HOME/graphical" ;;
+          *stop*hermes-wechat-login-*) echo "$3" >> "$HOME/closed" ;;
         esac""",
-        "systemd-notify": 'test "$1" = WATCHDOG=1',
-        "systemd-run": 'test -z "${ANTHROPIC_API_KEY+x}" && printf "%s\\n" "$@" > "$HOME/transient"',
-        "sleep": "exit 42",
+        "loginctl": """case "$1" in
+          show-user) test "$2" = "$(id -u)" && echo 3 ;;
+          show-session) test "$2" = 3 && printf 'Active=yes\\nRemote=%s\\nType=wayland\\nLockedHint=%s\\n' "${REMOTE:-no}" "${LOCKED:-no}" ;;
+        esac""",
+        "xdpyinfo": 'test "$DISPLAY" = :44 && test -f "$HOME/display-ready"',
+        "systemd-notify": 'test "$1" = WATCHDOG=1 || test "$1" = --ready',
+        "systemd-run": """test -z "${ANTHROPIC_API_KEY+x}" || exit 80
+        printf '%s\\n' "$@" > "$HOME/transient"
+        case "$*" in *--unit=hermes-wechat-login-*)
+          test "${START_ERROR:-0}" = 0 || exit 1
+          while test "$#" -gt 2; do
+            case "$1" in --setenv=WX_LOGIN_*) export "${1#--setenv=}" ;; esac
+            shift
+          done
+          test "$1" = "$HOME/.local/lib/hermes-wechat/wx-desk" && test "$2" = open || exit 82
+          export DISPLAY="${DESKTOP_DISPLAY:-:44}" XDG_SESSION_ID="${SESSION:-3}"
+          exec "$@" ;;
+        esac""",
+        "vncviewer": """echo "$*" >> "$HOME/windows"
+        if test -n "${MANUAL:-}"; then echo ready; read -r done; fi""",
+        "sleep": """if test -s "$HOME/steps"; then
+            read -r step < "$HOME/steps"
+            sed -i 1d "$HOME/steps"
+            case "$step" in
+                desktop) touch "$HOME/graphical" ;;
+                display) touch "$HOME/display-ready" ;;
+                pause) touch "$HOME/.config/hermes-wechat/paused" ;;
+                *) echo "$step" > "$HOME/probe" ;;
+            esac
+        else exit 42; fi""",
         "podman": """test -z "${ANTHROPIC_API_KEY+x}" || exit 82
         case "$1" in
           container) test "$2" = exists ;;
           inspect) case "$*" in
-            *"/bridge"*) echo "$HOME/hermes-wechat/bridge" ;;
+            *"/bridge"*) if test -d "$HOME/hermes-wechat-service"; then echo "$HOME/hermes-wechat-service/bridge"
+                          else echo "$HOME/hermes-wechat/bridge"; fi ;;
             *"/session"*) echo "$HOME/hermes-wechat/stage" ;;
             *) echo "hermes-wechat-assistant true ${OWNER:-private-v1} hermes-wechat-account" ;;
           esac ;;
-          exec) case "$*" in *probe) exit "$PROBE";; esac ;;
+          exec) case "$*" in
+            *probe) if test -f "$HOME/probe"; then exit "$(cat "$HOME/probe")"; fi; exit "$PROBE" ;;
+            *desktop.standby*) echo unexpected >> "$HOME/restart"; exit 1 ;;
+          esac ;;
           *) exit 81 ;;
         esac""",
     }.items():
@@ -68,13 +102,65 @@ print("one listener", os.environ["WX_BOT_NAME"], os.environ["WX_HARNESS"])
 
     def invoke(action, code=0, **options):
         env = dict(PATH=tmp+":/usr/bin", HOME=tmp, XDG_RUNTIME_DIR=tmp, WX_PERSIST="1",
-                   INVOCATION_ID="test", PROBE="0")
+                   INVOCATION_ID="b"*32, PROBE="0")
         env.update(options)
         result = subprocess.run([base/"wx-desk", action], env=env, timeout=4, capture_output=True, text=True)
         assert result.returncode == code, (action, result.returncode, result.stderr)
         return result.stdout
 
     assert "one listener hermes codex" in invoke("listen", WX_HARNESS="claude")
+    windows, closed = home/"windows", home/"closed"
+
+    def probes(*steps, **options):
+        (home/"probe").write_text(str(steps[0]))
+        (home/"steps").write_text("".join(f"{step}\n" for step in steps[1:]))
+        output = invoke("listen", 0 if steps[-1] == 0 else 42, **options)
+        (home/"probe").unlink()
+        assert not (home/"steps").read_text()
+        assert ("one listener" in output) == (steps[-1] == 0)
+
+    probes(10, 10)
+    assert not (home/"transient").exists()
+    probes(10, "desktop", 10)
+    assert not windows.exists()
+    (home/"display-ready").touch()
+    for opts in (dict(REMOTE="yes"), dict(LOCKED="yes"), dict(SESSION="4"),
+                 dict(DESKTOP_DISPLAY="remote:1"), dict(START_ERROR="1")):
+        probes(10, 10, **opts)
+    probes(11, 12, 13, 14, 14, 1, 124, 10, 0)
+    assert not windows.exists() and not closed.exists()
+    (home/"graphical").unlink()
+    (home/"display-ready").unlink()
+    probes(10, 10, "desktop", "display", 10, 13, 14, 11, 12, 125, 10, 10)
+    command = (home/"transient").read_text().splitlines()
+    unit = "hermes-wechat-login-" + "b"*32 + ".service"
+    assert f"--unit={unit}" in command and "--collect" in command
+    assert command[-2:] == [str(app/"wx-desk"), "open"]
+    assert len(windows.read_text().splitlines()) == 1 and not closed.exists()
+    args = windows.read_text().split()
+    assert args[-1] == str(runtime/"bridge/desktop.sock")
+    for option in ("AcceptClipboard", "SendClipboard", "SendPrimary", "SetPrimary", "RemoteResize"):
+        assert f"-{option}=0" in args
+    assert not (home/"restart").exists()
+    # The automatic viewer already exited. A manual replacement must survive recovery.
+    with subprocess.Popen([base/"wx-desk", "open"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=dict(PATH=tmp+":/usr/bin", HOME=tmp, XDG_RUNTIME_DIR=tmp, MANUAL="1")) as manual:
+        try:
+            assert select.select([manual.stdout], [], [], 3)[0] and manual.stdout.readline() == b"ready\n"
+            probes(10, 10, 0, INVOCATION_ID="c"*32)
+            assert closed.read_text().splitlines() == [unit] and manual.poll() is None
+            probes(10, 10, 0)
+            assert len(windows.read_text().splitlines()) == 2 and manual.poll() is None
+        finally:
+            manual.communicate(b"close\n", timeout=3)
+    probes(10, 10, 15, 11, 13, INVOCATION_ID="d"*32)
+    assert len(windows.read_text().splitlines()) == 3
+    assert closed.read_text().splitlines()[-1] == "hermes-wechat-login-" + "d"*32 + ".service"
+    probes(15, 0)
+    probes(10, "pause", 10)
+    assert len(windows.read_text().splitlines()) == 3 and (config/"paused").is_file()
+    (config/"paused").unlink()
+    (home/"transient").unlink()
     (app/"service.sh").write_text("echo 'old service'; exit 0\n")
     invoke("ask", 1, WX_HARNESS="claude")
     shutil.copyfile(base/"service.sh", app/"service.sh")
@@ -96,7 +182,7 @@ print("one listener", os.environ["WX_BOT_NAME"], os.environ["WX_HARNESS"])
     invoke("listen", 1)
     harness.unlink()
     assert "@团子 /ask" in invoke("--help")
-    for level, phrase in ((10,"登录"),(11,"原群"),(12,"不会重试"),(13,"同步")):
+    for level, phrase in ((10,"登录"),(11,"原群"),(12,"不会重试"),(13,"同步"),(14,"网络"),(125,"探测失败")):
         invoke("listen", 42, PROBE=str(level))
         assert phrase in (runtime/"state").read_text()
     invoke("listen", 42, LEGACY="0")
@@ -143,4 +229,4 @@ print("one listener", os.environ["WX_BOT_NAME"], os.environ["WX_HARNESS"])
     assert "claude" in invoke("status", WX_PERSIST="0", LEGACY="0")
     invoke("ask", WX_PERSIST="0")
     assert "--setenv=WX_HARNESS=codex" in (home/"transient").read_text().splitlines()
-print("Service startup, harness selection, auth wait, duplicate guard, pause, resume and delivery guards OK")
+print("Service startup, harness selection, late desktop, login, viewer ownership, pause, resume and delivery guards OK")

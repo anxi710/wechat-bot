@@ -7,7 +7,7 @@
 - 使用已登录图形桌面的普通 Linux 用户。需要可用的用户级 systemd、rootless Podman、pasta 网络、Bash、GNU coreutils、GNU tar 和普通用户的本机终端。
 - 安装官方 Linux 微信，确认主程序位于 `/opt/wechat/wechat`。镜像构建会把该目录复制进本地镜像。不要把镜像推到注册表。
 - 使用系统 Python 3，安装 Click、PyQt6、PyGObject、dbus-python、AT-SPI 和时区数据。前台剪贴板需要 wl-clipboard。图形菜单入口需要 desktop-file-utils。Fedora 包名见下方检查命令。
-- 建议安装 TigerVNC 查看器。找不到 `vncviewer` 时，准备脚本会通过 dnf5 下载并校验 Fedora 包，再用 rpm2cpio 和 cpio 解压到用户目录。
+- 查看器用 `flock` 防止重复打开，自动弹窗用 `xdpyinfo` 检查本机显示。建议安装 TigerVNC 查看器。找不到 `vncviewer` 时，准备脚本会通过 dnf5 下载并校验 Fedora 包，再用 rpm2cpio 和 cpio 解压到用户目录。
 - 在宿主机安装所选的命令行程序。先核对[模型与工具限制](../COMPATIBILITY.md#模型与工具限制)，再按下节用合成问题验证起草。若模型无法工作，先不要启用监听。
 
 ```sh
@@ -95,6 +95,10 @@ wx-desk status
 | `wx-desk open` | 打开本机查看器。关闭窗口不退出账号，查看器禁用双向剪贴板。 |
 
 需要登录后自启时，执行 `systemctl --user enable hermes-wechat.service`。取消用 `systemctl --user disable hermes-wechat.service`。用户服务何时启动取决于系统的用户会话和驻留设置。安装脚本不修改驻留设置。微信仍可能要求本人扫码。
+
+已绑定且未暂停时，监听服务连续两次检测到微信需要登录，才在当前用户解锁的本机图形桌面打开查看器。服务先启动时会等桌面就绪。正常监听或等待同步时不会弹窗，无需另设 KDE 自启动项。
+
+请本人扫码或在手机上确认。确认已登录后，程序只收起自动打开的窗口。原群核对通过、输入框为空且消息就绪后，后台继续补读和监听。提前关闭窗口后，本轮不会再弹，可从应用菜单「WeChat Bot 微信登录」或用 `wx-desk open` 重新打开。手动暂停后仍须用 `wx-desk ask` 恢复。
 
 ## 排查与升级
 

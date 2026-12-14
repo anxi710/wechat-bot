@@ -528,24 +528,68 @@ class AskWatch(Watch):
             self.last = now()
 
 
+def login_state(A, frame):
+    # Loading, offline and interactive login screens share the same small frame.
+    R, S = A.Role, A.StateType
+    width = A.Component.get_extents(frame, A.CoordType.SCREEN).width
+    if width <= 0:
+        return 11
+    small = width < 420
+    pending = [frame]
+    waiting = 14 if small else 11
+    requested = False
+    for _ in range(128):
+        if not pending:
+            return 10 if requested else waiting
+        node = pending.pop()
+        if not ui.has(node, S.SHOWING, S.VISIBLE):
+            continue
+        role = node.get_role()
+        if role in (R.FRAME, R.FILLER, R.PANEL, R.LAYERED_PANE, R.SPLIT_PANE):
+            pending.extend(ui.children(node))
+            continue
+        if not small:
+            # A populated sidebar confirms login without reading chats or authorizing a different group.
+            if (role in (R.LIST, R.LIST_BOX) and node.get_name() in ("会话", "聊天", "Chats")
+                    and node.get_child_count() > 0 and ui.has(frame, S.ACTIVE)):
+                return 15
+            continue
+        if role not in (R.PUSH_BUTTON, R.LABEL, R.STATIC):
+            continue
+        text = " ".join((node.get_name() or "").lower().split())
+        if role == R.PUSH_BUTTON:
+            if not ui.has(node, S.ENABLED):
+                continue
+        elif re.search(r"网络|连接中|正在登录|登录中|同步中|加载中|失败|超时|"
+                       r"network|connecting|logging in|syncing|loading|failed|timed out", text):
+            return 14
+        if (text in ("登录", "登录微信", "重新登录", "进入微信", "log in", "log in again", "log in to wechat",
+                     "log in to weixin", "enter weixin", "enter wechat", "scan again", "scan to log in")
+                or re.search(r"扫码|扫一扫|扫描二维码|手机.*确认|scan .*code|scan with we|confirm .*phone", text)):
+            requested = True
+    return waiting
+
+
 def probe():
     """Return only a health code. Select the pinned row only from an empty chat."""
     app = QCoreApplication(["wx-probe"])
+    desktop = None
     try:
-        watcher = AskWatch(PrivateDesktop(False, ask=True), ui.OFFICIAL)
+        desktop = PrivateDesktop(False, ask=True)
+        watcher = AskWatch(desktop, ui.OFFICIAL)
         return 0 if watcher.snapshot() else 13
     except Refused:
         if (Path.home()/".local/state/hermes/ask.pending").exists():
             return 12
+        if desktop is None:
+            return 1
         A = ui.accessibility()
-        for client in ui.children(A.get_desktop(0)):
-            if not ui.OFFICIAL.samefile(f"/proc/{client.get_process_id()}/exe"):
-                continue
-            for frame in ui.children(client):
-                if (frame.get_role() == A.Role.FRAME and ui.has(frame, A.StateType.SHOWING)
-                        and A.Component.get_extents(frame, A.CoordType.SCREEN).width < 420):
-                    return 10
-        return 11
+        frames = [frame for client in ui.children(A.get_desktop(0))
+                  if ui.OFFICIAL.samefile(f"/proc/{client.get_process_id()}/exe")
+                  for frame in ui.children(client) if frame.get_role() == A.Role.FRAME
+                  and ui.has(frame, A.StateType.SHOWING, A.StateType.VISIBLE)
+                  and frame.get_name() in ("微信", "WeChat", "Weixin")]
+        return login_state(A, frames[0]) if len(frames) == 1 else 11
 
 
 def guest(simulate=False):

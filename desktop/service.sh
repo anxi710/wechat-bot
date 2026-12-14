@@ -5,6 +5,7 @@ label=io.hermes.wechat=private-v1
 listener=hermes-wechat.service
 desktop=hermes-wechat-desktop.service
 viewerroot=$base
+login_viewer=$runtime/login-viewer
 WX_HARNESS=codex
 if [[ $action != pause && $action != stop && ! ( $action == harness && $# == 2 ) ]]; then
     [[ -x "$config" ]] || fail '无法读取服务配置目录。'
@@ -64,11 +65,45 @@ prepare_volume() {
     fi
 }
 
+show_login() {
+    local session info
+    [[ ! -e $login_viewer && ! -f $config/paused ]] || return 0
+    service is-active --quiet graphical-session.target || return 0
+    session=$(loginctl show-user "$UID" -p Display --value) || return 0
+    [[ -n $session ]] || return 0
+    info=$(loginctl show-session "$session" -p Active -p Remote -p Type -p LockedHint) || return 0
+    [[ $info == *Active=yes* && $info == *Remote=no* && $info == *LockedHint=no* &&
+       ( $info == *Type=wayland* || $info == *Type=x11* ) ]] || return 0
+    # A fresh user unit inherits KDE's display even when the listener started at boot.
+    if systemd-run --user --quiet --collect --unit="hermes-wechat-login-$INVOCATION_ID.service" \
+        --property=Type=notify --property=NotifyAccess=all --property=TimeoutStartSec=12s \
+        --property=TimeoutStopSec=3s --property=PartOf=graphical-session.target \
+        --property=StandardOutput=null --property=StandardError=null --property=LimitCORE=0 \
+        --property='UnsetEnvironment=ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN' \
+        --setenv=PATH=/usr/bin:/bin --setenv=WX_PERSIST=1 \
+        --setenv="WX_LOGIN_SESSION=$session" --setenv="WX_LOGIN_VIEWER=$id" \
+        "$base/wx-desk" open; then
+        # Keep the episode marked even if the user dismisses the viewer or the listener restarts.
+        printf '%s\n' "$INVOCATION_ID" > "$login_viewer"
+    fi
+}
+
+hide_login() {
+    local owner
+    [[ -f $login_viewer ]] || return 0
+    owner=$(<"$login_viewer")
+    if [[ $owner =~ ^[0-9a-f]{32}$ ]]; then
+        service stop "hermes-wechat-login-$owner.service" 2>/dev/null || :
+    fi
+    unlink "$login_viewer"
+}
+
 watch_group() {
-    local code state
+    local code state login_candidate=''
     : > "$runtime/ask.status"
     while :; do
         systemd-notify WATCHDOG=1
+        code=1
         if [[ -f $config/paused ]]; then
             state='已暂停，保留登录'
         elif ! bound; then
@@ -83,20 +118,28 @@ watch_group() {
                 0)
                     [[ ! -f $config/paused ]] || continue
                     same_binding
+                    hide_login
                     printf '%s\n' '正在核对原群历史' > "$runtime/state"
                     : > "$runtime/ask.error"
                     export WX_HARNESS
                     exec /usr/bin/python3 -IB "$runtime/stage/wechat-hermes-cli/wx-ask" host "$id" "$WX_HARNESS"
                     ;;
-                10) state='等待手机确认登录。可从应用菜单打开「WeChat Bot 微信登录」，或运行 wx-desk open。' ;;
+                10)
+                    if [[ $login_candidate == "$id" ]]; then show_login; fi
+                    state='等待手机确认登录。可从应用菜单打开「WeChat Bot 微信登录」，或运行 wx-desk open。'
+                    ;;
                 11) state='等待原群和空输入框，未发送' ;;
                 12) state='上次发送未确认，暂停回复，不会重试' ;;
                 13) state='等待微信同步原群记录' ;;
-                *) state='等待微信就绪' ;;
+                14) state='等待微信连接网络或加载登录界面' ;;
+                15) hide_login; state='微信已登录，等待原群和空输入框，未发送' ;;
+                *) state='微信探测失败，等待服务重试' ;;
             esac
         else
             state='等待私有桌面启动'
         fi
+        login_candidate=''
+        if [[ $code == 10 ]]; then login_candidate=$id; fi
         printf '%s\n' "$state" > "$runtime/state"
         sleep 7
     done
