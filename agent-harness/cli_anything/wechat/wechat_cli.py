@@ -6,6 +6,7 @@ import sys
 
 import click
 
+from . import __version__
 from .core.identity import BOT_NAME
 
 from .core.request import DEMO, LIMIT, TTL, Refused, Request, checked, exchange, now, reserve, mark_time
@@ -19,6 +20,7 @@ def emit(data):
 
 
 @click.group()
+@click.version_option(__version__, prog_name="WeChat Bot", help="显示 WeChat Bot 版本并退出。")
 @click.option("--json", "machine", is_flag=True, help="以 JSON 输出结果。")
 @click.pass_context
 def cli(ctx, machine):

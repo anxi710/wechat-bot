@@ -33,6 +33,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.returncode == code, (args, result.returncode, result.stderr)
         return result
 
+    version = run(source / "wx-hermes", "--version").stdout
     run(build)
     original = archive.read_bytes()
     os.utime(source / "wx-hermes", (1, 1))
@@ -51,6 +52,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert sorted(tar.getnames()) == sorted(f"{app.name}/{name}" for name in files)
         assert all(member.isfile() for member in tar)
         tar.extractall(home, filter="data")
+    assert run(app / "wx-hermes", "--version").stdout == version
     assert "watch" in run(app / "wx-hermes", "--help").stdout
     for harness in ("codex", "claude"):
         status = run("/usr/bin/env", f"WX_HARNESS={harness}", app / "wx-hermes", "--json", "status")

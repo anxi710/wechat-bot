@@ -12,6 +12,7 @@ import termios
 import unittest
 from unittest.mock import patch
 
+from cli_anything.wechat import __version__
 from cli_anything.wechat.core import codex, draft, harness
 from cli_anything.wechat.core.request import Refused, Request, now
 
@@ -55,6 +56,11 @@ class EndToEnd(unittest.TestCase):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options))
         self.addCleanup(proc.kill)
         return proc
+
+    def test_version(self):
+        output = subprocess.check_output([ROOT / "wechat-bot", "--version"], env=self.env, text=True)
+        self.assertEqual(output.strip(), f"WeChat Bot, version {__version__}")
+        self.assertFalse(self.invoked.exists())
 
     def test_help_and_status(self):
         output = subprocess.check_output([ROOT / "wx-hermes", "--help"], env=self.env, text=True)
@@ -169,7 +175,8 @@ class EndToEnd(unittest.TestCase):
         def tool(name, **kwargs):
             return rpc("tools/call", dict(name=name, arguments=kwargs))
 
-        rpc("initialize", dict(protocolVersion="2025-11-25"))
+        info = rpc("initialize", dict(protocolVersion="2025-11-25"))
+        self.assertEqual(info["serverInfo"], dict(name="wx-hermes", version=__version__))
         rpc("notifications/initialized", {}, None)
         self.assertEqual([t["name"] for t in rpc("tools/list", {})["tools"]], ["take", "submit_draft"])
         self.assertTrue(tool("shell", command="bad")["isError"])

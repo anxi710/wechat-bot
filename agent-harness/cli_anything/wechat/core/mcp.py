@@ -2,6 +2,7 @@
 import json
 import sys
 
+from .. import __version__
 from .request import Refused, checked, encode_json, exchange
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -40,7 +41,7 @@ def serve():
                 version = params.get("protocolVersion")
                 response["result"] = dict(protocolVersion=version if version in VERSIONS else VERSIONS[0],
                                           capabilities={"tools": {}},
-                                          serverInfo=dict(name="wx-hermes", version="1.0"))
+                                          serverInfo=dict(name="wx-hermes", version=__version__))
                 stage = "init"
             elif method == "ping":
                 response["result"] = {}

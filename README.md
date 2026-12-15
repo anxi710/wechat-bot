@@ -30,11 +30,14 @@
 
 ## 快速开始
 
-从 `main` 分支获取源码，或[下载正式版](https://github.com/anxi710/wechat-bot/releases/latest)。`v0.1.0` 只内置 Codex。要使用 Claude Code，请选 `main`。
+当前 `main` 分支的源码版本为 `0.2.0`。正式版请从 [GitHub Releases](https://github.com/anxi710/wechat-bot/releases/latest) 下载。[`v0.1.0`](https://github.com/anxi710/wechat-bot/releases/tag/v0.1.0) 只内置 Codex。
+
+与 `v0.1.0` 相比，`0.2.0` 支持选用 Claude Code。启用监听后，微信需要本人登录时，[常驻服务](desktop/README.md#日常操作)会在已解锁的本机桌面打开登录窗口。登录后只收起自动打开的窗口。若原群历史暂未接续，助手会在空闲时[重试补读](agent-harness/WECHAT.md#掉线和补答)，不会重放迟补的指令。
 
 进入项目根目录，使用系统 Python 3 和 Click 运行以下命令。打包测试还需要 PyQt6。无需登录微信或模型服务。
 
 ```sh
+./wechat-bot --version
 ./wechat-bot --help
 ./wechat-bot --json status
 ./desktop/test-package
