@@ -177,6 +177,8 @@ case "$action" in
             export LD_LIBRARY_PATH="${viewerroot:-$runtime}/viewer/usr/lib64"
         fi
         export XDG_CONFIG_HOME="$runtime/viewerconf" XDG_STATE_HOME="$runtime/viewerstate" XDG_CACHE_HOME="$runtime/viewercache"
+        viewer_args=(-SecurityTypes=None -AcceptClipboard=0 -SendClipboard=0 -SendPrimary=0 -SetPrimary=0
+                     -RemoteResize=0 -ReconnectOnError=0 -Shared=1 "$socket")
         if [[ -n ${viewerroot:-} ]]; then
             if [[ -n ${WX_LOGIN_VIEWER:-} ]]; then
                 [[ $WX_LOGIN_VIEWER == "$id" && ${XDG_SESSION_ID:-} == "$WX_LOGIN_SESSION" &&
@@ -187,9 +189,24 @@ case "$action" in
             fi
             exec 9>"$runtime/viewer.lock"
             flock -n 9 || exit 0
+            if [[ -n ${WX_LOGIN_VIEWER:-} ]]; then
+                # TigerVNC exits 1 on TERM. Only a stop of our own unit is a clean dismissal.
+                stop_viewer() {
+                    local unit
+                    unit=$(service whoami)
+                    [[ $(service show -p ActiveState --value "$unit") == deactivating ]] || exit 143
+                    exit 0
+                }
+                trap stop_viewer TERM
+                # TigerVNC also exits 0 on connection loss. Keep CConn diagnostics in the pipe.
+                LC_ALL=C.UTF-8 "$viewer" -AlertOnFatalError=0 -Log=CConn:stdout:30 "${viewer_args[@]}" |
+                    awk '$1 == "CConn:" && !/CConn: +(Connected to socket|Throughput |Using pixel format)/ { failed=1 }
+                         END { exit failed }' &
+                wait "$!"
+                exit 0
+            fi
         fi
-        exec "$viewer" -SecurityTypes=None -AcceptClipboard=0 -SendClipboard=0 -SendPrimary=0 -SetPrimary=0 \
-            -RemoteResize=0 -ReconnectOnError=0 -Shared=1 "$socket"
+        exec "$viewer" "${viewer_args[@]}"
         ;;
     diagnose|test-reply)
         if running; then fail '请先运行 wx-desk pause。'; fi

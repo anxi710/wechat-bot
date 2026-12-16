@@ -7,7 +7,7 @@
 - 使用已登录图形桌面的普通 Linux 用户。需要可用的用户级 systemd、rootless Podman、pasta 网络、Bash、GNU coreutils、GNU tar 和普通用户的本机终端。
 - 安装官方 Linux 微信，确认主程序位于 `/opt/wechat/wechat`。镜像构建会把该目录复制进本地镜像。不要把镜像推到注册表。
 - 使用系统 Python 3，安装 Click、PyQt6、PyGObject、dbus-python、AT-SPI 和时区数据。前台剪贴板需要 wl-clipboard。图形菜单入口需要 desktop-file-utils。Fedora 包名见下方检查命令。
-- 查看器用 `flock` 防止重复打开，自动弹窗用 `xdpyinfo` 检查本机显示。建议安装 TigerVNC 查看器。找不到 `vncviewer` 时，准备脚本会通过 dnf5 下载并校验 Fedora 包，再用 rpm2cpio 和 cpio 解压到用户目录。
+- 查看器用 `flock` 防止重复打开。自动弹窗用 `xdpyinfo` 检查本机显示，用 `awk` 检查 TigerVNC 的连接诊断。建议安装 TigerVNC 查看器。找不到 `vncviewer` 时，准备脚本会通过 dnf5 下载并校验 Fedora 包，再用 rpm2cpio 和 cpio 解压到用户目录。
 - 在宿主机安装所选的命令行程序。先核对[模型与工具限制](../COMPATIBILITY.md#模型与工具限制)，再按下节用合成问题验证起草。若模型无法工作，先不要启用监听。
 
 ```sh
@@ -107,7 +107,8 @@ wx-desk status
 - 完整群标题含人数。群名、人数或账号发生变化时，先暂停并人工核对。当前版本单群绑定，`bind` 不覆盖已有配置。不要复制别人的绑定文件或手工改校验值。目标无法确认时改用手动起草。
 - 若提示上次发送未确认，核对手机和私有桌面。不要清除 `ask.pending` 或重发。
 - 若 `wx-desk status` 显示历史未接续，程序会保留断点并继续记录新消息。保持原群停在最新消息，留空输入框。每次连接空闲时最多复核三次。补录不会触发旧指令。复核耗尽后，未决断点保留到下次连接。恢复规则见[实现说明](../agent-harness/WECHAT.md)。
-- 升级前确认没有待答或结果不明的发送。先执行 `wx-desk pause` 和 `wx-desk stop`。在新源码目录重新运行 `./desktop/prepare.sh` 和 `./desktop/install-service.sh`。再执行 `wx-desk start`，核对群和账号后用 `wx-desk ask` 恢复。安装程序拒绝覆盖运行中的服务。回退时按相同步骤安装保留的旧版源码，勿删除数据卷。
+- 如果只更新登录窗口，可以在服务运行时执行 `./desktop/install-service.sh --viewer-only`。安装程序核对服务文件和 `wx-desk` 的其他操作后，只替换 `wx-desk`。新逻辑从下次打开窗口起生效，当前窗口、微信登录和监听保持不变。
+- 全量升级前确认没有待答或结果不明的发送。先执行 `wx-desk pause` 和 `wx-desk stop`。在新源码目录重新运行 `./desktop/prepare.sh` 和 `./desktop/install-service.sh`。再执行 `wx-desk start`，核对群和账号后用 `wx-desk ask` 恢复。全量安装会拒绝覆盖运行中的服务。回退时按相同步骤安装保留的旧版源码，勿删除数据卷。
 
 ## 开发与旧入口
 

@@ -8,6 +8,33 @@ config=$HOME/.config/hermes-wechat
 old=${XDG_RUNTIME_DIR:?}/hermes-wechat
 fail() { echo "$1" >&2; exit 1; }
 
+if (( $# )); then
+    [[ $# == 1 && $1 == --viewer-only ]] || fail '用法：install-service.sh [--viewer-only]'
+    target=$app/wx-desk
+    [[ -d $app && ! -L $app && -O $app && -f $target && ! -L $target && -O $target && -x $target &&
+       -L $HOME/.local/bin/wx-desk && $HOME/.local/bin/wx-desk -ef $target ]] ||
+        fail '未找到当前用户的常驻版 wx-desk。'
+    cmp -s service.sh "$app/service.sh" &&
+        cmp -s hermes-wechat.service "$units/hermes-wechat.service" &&
+        cmp -s hermes-wechat-desktop.service "$units/hermes-wechat-desktop.service" ||
+        fail '服务文件版本不一致，不能单独更新查看器。'
+    # A running desktop can use a new open branch, but no other launcher changes.
+    without_viewer() { sed '/^    open)$/,/^        ;;$/c\    open) ;;' "$1"; }
+    other_actions=$(without_viewer wx-desk)
+    [[ -n $other_actions && $(without_viewer "$target") == "$other_actions" ]] ||
+        fail 'wx-desk 的其他操作也有变化，不能单独更新查看器。'
+    bash -n wx-desk
+    if ! cmp -s wx-desk "$target"; then
+        tmp=$(mktemp "$app/.wx-desk.XXXXXXXX")
+        trap 'unlink "$tmp"' EXIT
+        install -m700 wx-desk "$tmp"
+        mv -T "$tmp" "$target"
+        trap - EXIT
+    fi
+    echo '查看器脚本已更新。下次打开窗口时生效，现有服务和窗口保持运行。'
+    exit 0
+fi
+
 [[ $(podman info --format '{{.Host.Security.Rootless}}') == true ]] || fail '需要普通用户的 Podman。'
 podman image exists localhost/hermes-wechat-temporary:45 || fail '请先运行 ./prepare.sh。'
 for unit in hermes-wechat-ask.service hermes-wechat.service hermes-wechat-desktop.service; do

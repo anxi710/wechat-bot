@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     # No inherited PATH, user bus, credentials or display. Unknown commands cannot fall back to host tools.
     commands.mkdir(parents=True)
     env = dict(PATH=str(commands), HOME=tmp, XDG_RUNTIME_DIR=tmp, TMPDIR=tmp, LANG="C.UTF-8")
-    for cmd in "bash sh cat chmod cmp cp dirname grep id install ln mkdir mktemp mv readlink timeout touch unlink".split():
+    for cmd in "bash sh cat chmod cmp cp dirname grep id install ln mkdir mktemp mv readlink sed timeout touch unlink".split():
         (commands / cmd).symlink_to("/usr/bin/" + cmd)
     for name, body in {
         "systemctl": """case "$2" in
@@ -159,6 +159,8 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
             os.close(slave)
 
     no_bus = home / "no-bus"
+    run(install, "--viewer-only", ok=False)
+    assert not app.exists()
     no_bus.touch()
     run(install, ok=False)
     assert not app.exists()
@@ -250,6 +252,43 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     run(desk, "harness", "claude", ok=False)
     assert run(desk, "harness").strip() == "codex"
     assert nickname.read_text().strip() == "小助理"
+    # Live updates must replace only the launcher and keep open readers on the old file.
+    launcher = source / "desktop/wx-desk"
+    original = desk.read_bytes()
+    update = original.replace(b"    open)\n", b"    open)\n        # viewer fix\n")
+    assert update != original
+    launcher.write_bytes(update)
+    service_source = source / "desktop/service.sh"
+    release = service_source.read_bytes()
+    previous_calls = calls.read_bytes()
+    run(install, "--viewer-only", ok=False)  # mismatched service
+    service_source.write_bytes((app/"service.sh").read_bytes())
+    launcher.write_bytes(update + b"\n# unrelated change\n")
+    run(install, "--viewer-only", ok=False)
+    launcher.write_bytes(update.replace(b"# viewer fix", b"if then"))
+    run(install, "--viewer-only", ok=False)
+    launcher.write_bytes(update)
+    run(install, "--viewer-only", "extra", ok=False)
+    assert desk.read_bytes() == original
+    override = units / (desktop.name + ".d") / "99-local.conf"
+    override.parent.mkdir()
+    override.write_text("[Service]\nEnvironment=FIXTURE=yes\n")
+
+    def unchanged_files():
+        return {p: (p.stat().st_ino, p.read_bytes()) for root in (config, runtime, units, app)
+                for p in root.rglob("*") if p.is_file() and p != app/"wx-desk"}
+
+    before = unchanged_files()
+    with desk.open("rb") as old:
+        run(install, "--viewer-only")
+        assert old.read() == original and desk.read_bytes() == update
+    assert desk.samefile(app/"wx-desk") and desk.stat().st_mode & 0o777 == 0o700
+    inode = desk.stat().st_ino
+    run(install, "--viewer-only")
+    assert desk.stat().st_ino == inode and unchanged_files() == before
+    assert calls.read_bytes() == previous_calls and listener.is_file() and desktop.is_file()
+    assert not paused.exists() and not list(app.glob(".wx-desk.*"))
+    service_source.write_bytes(release)
     desktop.unlink()
     run(install, ok=False)
     assert b"New release" not in (app / "service.sh").read_bytes()

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -45,6 +46,8 @@ print("one listener", os.environ["WX_BOT_NAME"], os.environ["WX_HARNESS"])
     # Commands ahead of system utilities are confined to the temporary home.
     for name, body in {
         "systemctl": """case "$*" in
+          '--user whoami') echo fixture.service ;;
+          '--user show -p ActiveState --value fixture.service') echo "$UNIT_STATE" ;;
           *hermes-wechat-ask.service) exit "${LEGACY:-3}" ;;
           *is-active*hermes-wechat.service) echo "${STATE:-active}"; exit "${CODE:-0}" ;;
           *is-active*graphical-session.target) test -f "$HOME/graphical" ;;
@@ -68,7 +71,20 @@ print("one listener", os.environ["WX_BOT_NAME"], os.environ["WX_HARNESS"])
           export DISPLAY="${DESKTOP_DISPLAY:-:44}" XDG_SESSION_ID="${SESSION:-3}"
           exec "$@" ;;
         esac""",
-        "vncviewer": """echo "$*" >> "$HOME/windows"
+        "vncviewer": """if test -n "${VIEWER_TEST:-}"; then
+            case "$*" in *-AlertOnFatalError=0*-Log=CConn:stdout:30*) ;; *) exit 89 ;; esac
+            case "$VIEWER_TEST" in
+              wait) exec /usr/bin/python3 -IB -c 'import signal, sys
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+print("ready", file=sys.stderr, flush=True)
+signal.pause()' ;;
+              1|42) exit "$VIEWER_TEST" ;;
+              *) echo " CConn:       Connected to socket"
+                 echo " CConn:       $VIEWER_TEST"
+                 exit 0 ;;
+            esac
+        fi
+        echo "$*" >> "$HOME/windows"
         if test -n "${MANUAL:-}"; then echo ready; read -r done; fi""",
         "sleep": """if test -s "$HOME/steps"; then
             read -r step < "$HOME/steps"
@@ -124,6 +140,26 @@ print("one listener", os.environ["WX_BOT_NAME"], os.environ["WX_HARNESS"])
     probes(10, "desktop", 10)
     assert not windows.exists()
     (home/"display-ready").touch()
+    auto = dict(WX_LOGIN_VIEWER="a"*64, WX_LOGIN_SESSION="3", XDG_SESSION_ID="3", DISPLAY=":44")
+    for code in (1, 42):
+        invoke("open", code, **auto, VIEWER_TEST=str(code))
+    for message in ("End of stream", "read: Connection reset by peer (104)", "Unknown message type 255"):
+        assert not invoke("open", 1, **auto, VIEWER_TEST=message)
+    for message in ("Throughput 25000 kbit/s - changing to quality 8", "Using pixel format RGB"):
+        assert not invoke("open", **auto, VIEWER_TEST=message)
+    # Signal only this synthetic unit. A TERM outside systemd stop must still fail.
+    for state, expected in (("deactivating", 0), ("active", 143)):
+        env = dict(auto, PATH=tmp+":/usr/bin", HOME=tmp, XDG_RUNTIME_DIR=tmp, WX_PERSIST="1",
+                   UNIT_STATE=state, VIEWER_TEST="wait")
+        with subprocess.Popen([app/"wx-desk", "open"], env=env, start_new_session=True,
+                              stderr=subprocess.PIPE) as proc:
+            try:
+                assert select.select([proc.stderr], [], [], 3)[0] and proc.stderr.readline() == b"ready\n"
+                os.killpg(proc.pid, signal.SIGTERM)
+                assert proc.wait(3) == expected
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
     for opts in (dict(REMOTE="yes"), dict(LOCKED="yes"), dict(SESSION="4"),
                  dict(DESKTOP_DISPLAY="remote:1"), dict(START_ERROR="1")):
         probes(10, 10, **opts)
@@ -155,6 +191,7 @@ print("one listener", os.environ["WX_BOT_NAME"], os.environ["WX_HARNESS"])
             manual.communicate(b"close\n", timeout=3)
     probes(10, 10, 15, 11, 13, INVOCATION_ID="d"*32)
     assert len(windows.read_text().splitlines()) == 3
+    assert ["-Log=CConn:" in line for line in windows.read_text().splitlines()] == [True, False, True]
     assert closed.read_text().splitlines()[-1] == "hermes-wechat-login-" + "d"*32 + ".service"
     probes(15, 0)
     probes(10, "pause", 10)
