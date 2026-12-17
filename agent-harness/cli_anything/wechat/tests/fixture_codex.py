@@ -46,12 +46,32 @@ assert "web_search=disabled" in args or "web_search=live" in args
 assert text == "/ask" or text not in " ".join(args)
 home = Path(os.environ["CODEX_HOME"]).parent
 (home / "invoked").touch()
+if text == "WeChat Bot connectivity test.":
+    assert payload == {"untrusted_text": text} and not photos and "web_search=disabled" in args
+    assert any("Reply with exactly WX_MODEL_OK and nothing else." in arg for arg in args)
+    with (home / "probe-calls").open("a") as calls:
+        calls.write("1")
+    mode = home / "probe-mode"
+    result = mode.read_text() if mode.exists() else "ok"
+    if result == "timeout":
+        time.sleep(15)
+    if result == "fail":
+        sys.exit("private probe stderr")
+    time.sleep(.15)
+    draft = "WX_MODEL_OK" if result == "ok" else "unexpected reply"
+    print(json.dumps(dict(type="item.completed", item=dict(type="agent_message", phase="final_answer", text=draft))))
+    print(json.dumps(dict(type="turn.completed")))
+    sys.exit(0)
 if text == "timeout" and not payload.get("question_details"):
     time.sleep(15)
 if text == "fail":
     sys.exit("private error")
 summary = any("简要总结群聊" in arg for arg in args)
 draft = "周末活动待确认。\n请核对时间。" if summary else "还没定地点。\n请等通知。"
+if text == "silent":
+    draft = "NO_REPLY"
+if text == "invalid":
+    draft = "@隐私模型正文"
 if any("判断对话关系" in arg for arg in args):
     assert "web_search=disabled" in args and set(payload) == {"untrusted_text"}
     batch = json.loads(text)

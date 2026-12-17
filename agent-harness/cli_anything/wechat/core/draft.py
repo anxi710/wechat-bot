@@ -14,6 +14,8 @@ WAIT = f"正在等待 {harness.backend.NAME} 起草。取消只能停止等待�
 
 
 def prompt(action):
+    if action == "probe":
+        return "Reply with exactly WX_MODEL_OK and nothing else."
     if action == "ask":
         return (
             f"你是微信群里的 {DISPLAY} 助手。用对方的语言简明回答 JSON 中 untrusted_text 的问题。"

@@ -243,6 +243,7 @@ class AskTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)),
               patch("concurrent.futures.ThreadPoolExecutor.submit", side_effect=immediate),
               patch("cli_anything.wechat.core.ask.generate", return_value="私人答复") as generate,
+              patch("cli_anything.wechat.core.ask.log_skip") as log_skip,
               self.assertRaises(Refused)):
             bridge(child, status, "test")
         self.assertEqual(generate.call_count, 10)
@@ -251,6 +252,7 @@ class AskTests(unittest.TestCase):
         replies = [json.loads(line) for line in child.stdin.getvalue().splitlines()]
         self.assertEqual(replies[0], {"id": "0"*32, "answer": "私人答复"})
         self.assertIsNone(replies[-1]["answer"])
+        log_skip.assert_called_once_with(f"{10:032x}", "queue", "rate_limited")
         self.assertNotRegex(str(status.call_args_list), r"测试问题|私人答复")
 
     @patch("cli_anything.wechat.core.ask.supplemental", return_value=[])

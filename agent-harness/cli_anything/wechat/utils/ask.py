@@ -16,7 +16,7 @@ from ..core.chat import Action, ChatWindow
 from ..core.group_log import CONTEXT, HISTORY_LIMIT, group_tag, read_anchor, recordable
 from ..core.identity import BOT_NAME
 from ..core.intent import Candidates
-from ..core.protocol import HELP, PHOTOS, RECALL, STATUS, STOP, WAKE, parse, read, send
+from ..core.protocol import HELP, MODEL_STATUS, PHOTOS, RECALL, STATUS, STOP, WAKE, parse, read, send
 from ..core.recovery import RETRY_DELAYS
 from ..core.request import LIMIT, Refused, checked, now
 from ..core.voice import farewell, greeting
@@ -284,15 +284,7 @@ class AskWatch(Watch):
             if batch:
                 emit_event("route", **batch)
             return bool(self.candidates)
-        # The completed answer can arrive just before the requested labels. Avoid read-ahead.
-        emit_event("labels")
-        result = read(sys.stdin.buffer.raw)
-        if "answer" in result:
-            if self.held is not None or not self.tasks.active or result["id"] != self.tasks.active:
-                raise Refused("判断接话期间的问题序号变化。")
-            self.held = result
-            result = read(sys.stdin.buffer.raw)
-        labels = result["labels"]
+        labels = self.host_result("labels")["labels"]
         if labels is None:
             return True
         parent, decisions = self.candidates.finish(labels)
@@ -309,6 +301,24 @@ class AskWatch(Watch):
                 self.tasks.append(row)
                 parent = key
         return bool(self.candidates)
+
+    def host_result(self, event):
+        # A completed answer may precede the requested result. Avoid read-ahead.
+        emit_event(event)
+        result = read(sys.stdin.buffer.raw)
+        if "answer" in result:
+            if self.held is not None or not self.tasks.active or result["id"] != self.tasks.active:
+                raise Refused("读取本机状态时问题序号变化。")
+            self.held = result
+            result = read(sys.stdin.buffer.raw)
+        return result
+
+    def model_status(self):
+        result = self.host_result("model_status")
+        code = result.get("model")
+        if set(result) != {"model"} or not isinstance(code, str) or code not in MODEL_STATUS:
+            raise Refused("模型连通状态格式不符。")
+        return code
 
     def attach(self, text, relation=None):
         if not self.chat.awake:
@@ -344,7 +354,10 @@ class AskWatch(Watch):
             if action is Action.STOP:
                 self.close_chat(text)
             elif action is Action.SKIP:
-                emit_event("skip")
+                if parse(text):
+                    emit_event("skip", id=secrets.token_hex(16), reason="queue_full")
+                else:
+                    emit_event("skip")
             else:
                 key = secrets.token_hex(16)
                 wake = action is Action.WAKE
@@ -398,16 +411,21 @@ class AskWatch(Watch):
                 or incoming):
             raise Refused("发送前原问题或连接已变化。")
 
-    def complete(self, sent):
+    def complete(self, sent, reason=None):
         if sent:
             # Only an exact local echo releases this request. Never touch the fixed test marker.
             self.desktop.marker.unlink()
-        key = self.report.finish() if self.report.active else self.tasks.finish()
+        if self.report.active:
+            key = self.report.finish()
+            reason = None
+        else:
+            reason = (self.tasks.skip_reason or reason) if parse(self.tasks.rows[0][1], natural=True) else None
+            key = self.tasks.finish()
         if not self.tasks.active:
             self.expires = None
         self.wrote = self.clicked = self.echo = False
         self.draft = None
-        emit_event("sent" if sent else "skip", id=key)
+        emit_event("sent" if sent else "skip", id=key, **({"reason": reason} if reason and not sent else {}))
 
     def advance(self):
         try:
@@ -472,7 +490,8 @@ class AskWatch(Watch):
                 return self.complete(False)
             self.expires = self.expires or now()+8
             emit_event("writing")
-            return self.write(self.report.render(tasks, self.chat.until, self.connected))
+            model = self.model_status() if STATUS.fullmatch(self.report.row[1]) else None
+            return self.write(self.report.render(tasks, self.chat.until, self.connected, model))
         if not self.report.row and self.chat.awake and self.candidates:
             # Explicit commands keep their priority even in a burst of unrelated messages.
             pending = self.route()
@@ -482,7 +501,7 @@ class AskWatch(Watch):
                 return
         if tasks.answer is not None:
             if tasks.cancelling or not self.source():
-                return self.complete(False)
+                return self.complete(False, "source_unverified")
             _, original, received, _ = tasks.rows[0]
             key = tasks.active if parse(original, natural=True) else None
             if key and not parse(original):
@@ -503,7 +522,7 @@ class AskWatch(Watch):
                     self.timer.start(1 + int((due - instant) * 1000))
                 return
             if not self.source():
-                return self.complete(False)
+                return self.complete(False, "source_unverified")
             tasks.begin()
             self.expires = now() + 100
             if original is None or STOP.fullmatch(original) or WAKE.fullmatch(original):
@@ -519,7 +538,7 @@ class AskWatch(Watch):
                 except Refused:
                     photos = None
                 if not self.refresh() or tasks.cancelling or not self.source():
-                    return self.complete(False)
+                    return self.complete(False, "source_unverified")
             self.last = now()
             self.expires = self.last+100
             emit_event("ask", id=tasks.active,
@@ -602,6 +621,12 @@ def guest(simulate=False):
         watcher.run(None)
     except Exception as exc:
         event = "uncertain" if watcher and watcher.wrote else "stop"
+        if (watcher and not watcher.clicked and not watcher.report.active and watcher.tasks.active
+                and parse(watcher.tasks.rows[0][1], natural=True)):
+            try:
+                emit_event("send_guard", id=watcher.tasks.active)
+            except OSError:
+                pass
         try:
             if event == "stop" and isinstance(exc, Refused):
                 if "历史消息" in str(exc):

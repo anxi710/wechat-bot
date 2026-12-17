@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -128,6 +129,8 @@ def desktop():
                 assert edit.text() == HELP_TEXT and "@hermes /ask" in HELP_TEXT and "@hermes /help" in HELP_TEXT
             elif last == "@hermes /ask 6*7":
                 assert edit.text() == "42。"
+            elif re.fullmatch(r"@hermes[ \u2005]/status", last):
+                (home / "status-rendered").write_text(edit.text())
             else:
                 assert edit.text().startswith("「HERMES · ") or edit.text() in (DRAFT, "请写下问题。", "42。", "我记住了。")
         else:
@@ -404,6 +407,14 @@ def exercise():
     if private == "ask":
         from cli_anything.wechat.core.group_log import GroupLog
         from cli_anything.wechat.utils.ask import fingerprint
+        journal = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        journal.bind(str(home / "journal"))
+        journal.settimeout(2)
+
+        def diagnostic(expected):
+            packet = journal.recv(1024).decode()
+            assert re.fullmatch(r"SYSLOG_IDENTIFIER=wechat-ask-skip\nPRIORITY=6\nMESSAGE=request=[a-f0-9]{32} "
+                                + re.escape(expected) + "\n", packet), packet
 
         def launch(blank=False, seconds=300):
             nonlocal proc
@@ -414,8 +425,9 @@ def exercise():
                 tell("blank")
             proc = subprocess.Popen([sys.executable, "-B", "-c", """
 import subprocess, sys
-from cli_anything.wechat.core.ask import bridge
+from cli_anything.wechat.core import ask
 from cli_anything.wechat.core.request import Refused
+ask.JOURNAL_SOCKET = sys.argv[2]
 with subprocess.Popen([sys.executable, "-B", "-c",
     "import cli_anything.wechat.core.chat as c; c.CHAT_SECONDS=" + sys.argv[1] +
     "; import cli_anything.wechat.core.recovery as r; r.RETRY_DELAYS=(3, 5, 10)" +
@@ -423,10 +435,10 @@ with subprocess.Popen([sys.executable, "-B", "-c",
     "; from cli_anything.wechat.utils.ask import guest; raise SystemExit(guest(True))"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE) as watcher:
     try:
-        bridge(watcher, lambda *s: print(*s[:3], flush=True), "fixture")
+        ask.bridge(watcher, lambda *s: print(*s[:3], flush=True), "fixture")
     except Refused as exc:
         print(str(exc), flush=True)
-""", str(seconds)], stdout=subprocess.PIPE, bufsize=0,
+""", str(seconds), str(home / "journal")], stdout=subprocess.PIPE, bufsize=0,
                 env=dict(os.environ, WX_PERSIST="0" if blank else "1"))
             state = read(proc)
             assert state == "待唤醒 0 0", state
@@ -491,6 +503,7 @@ with subprocess.Popen([sys.executable, "-B", "-c",
             tell("reject " + json.dumps("@hermes /ask fail"))
             assert read(proc) == "模型回答中 3 0"
             assert read(proc) == "就绪 3 1"
+            diagnostic("phase=model reason=model_failed exit_code=1")
             tell("reject " + json.dumps("@hermes /ask"))
             assert read(proc) == "模型回答中 3 1"
             state = read(proc)
@@ -503,6 +516,8 @@ with subprocess.Popen([sys.executable, "-B", "-c",
             tell("reject " + json.dumps("/stop"))
             assert read(proc) == "待唤醒 4 2"
             assert read(proc) == "待唤醒 4 3"
+            diagnostic("phase=queue reason=cancelled")
+            diagnostic("phase=queue reason=cancelled")
             assert read(proc) == "正在核对原群 4 3"
             assert read(child) == "clicked"
             assert read(proc) == "待唤醒 5 3"
@@ -513,6 +528,7 @@ with subprocess.Popen([sys.executable, "-B", "-c",
             assert read(proc) == "正在核对原群 5 3"
             assert read(child) == "clicked"
             assert read(proc) == "待唤醒 6 3"
+            assert "模型 codex · 正在测试" in (home / "status-rendered").read_text()
             wake(6, 3)
             tell("reject " + json.dumps("/ask timeout"))
             assert read(proc) == "模型回答中 7 3"
@@ -520,8 +536,11 @@ with subprocess.Popen([sys.executable, "-B", "-c",
             assert read(proc) == "正在核对原群 7 3"
             assert read(child) == "clicked"
             assert read(proc) == "模型回答中 8 3"
+            assert "模型 codex · 连通" in (home / "status-rendered").read_text()
+            assert (home / "probe-calls").read_text() == "1"
             tell("reject " + json.dumps("/stop"))
             assert read(proc) == "待唤醒 8 4"
+            diagnostic("phase=queue reason=cancelled")
             assert read(proc) == "正在核对原群 8 4"
             assert read(child) == "clicked"
             assert read(proc) == "待唤醒 9 4"
@@ -545,6 +564,7 @@ with subprocess.Popen([sys.executable, "-B", "-c",
             assert read(proc) == "模型回答中 12 4"
             tell("wrong-header")
             assert "停止" in read(proc)
+            diagnostic("phase=pre_send reason=source_unverified")
             assert proc.wait(3) == 0
             assert not select.select([child.stdout], [], [], .3)[0]
             launch(blank=True, seconds=4)
@@ -592,6 +612,7 @@ with subprocess.Popen([sys.executable, "-B", "-c",
             print("Private model: single ask, wake, queue, named help, status, revision, cancel, farewell, switch and no echo OK")
             return
         finally:
+            journal.close()
             if proc and proc.poll() is None:
                 proc.kill()
                 proc.wait()

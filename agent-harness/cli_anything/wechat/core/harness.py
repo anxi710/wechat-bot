@@ -18,6 +18,13 @@ PROVIDER = backend.PROVIDER
 MODEL = backend.MODEL
 
 
+class ModelFailure(Refused):
+    def __init__(self, message, reason, exit_code=None):
+        super().__init__(message)
+        self.reason = reason
+        self.exit_code = exit_code
+
+
 def executable(adapter):
     for directory in (Path.home() / ".local/bin", Path("/usr/local/bin"), Path("/usr/bin")):
         path = directory / adapter.BINARY
@@ -43,7 +50,10 @@ def answer(adapter, raw, *, web=False):
 
 @contextmanager
 def run(req, instruction, payload, photos, *, web):
-    binary, credentials = check_host()
+    try:
+        binary, credentials = check_host()
+    except Refused as exc:
+        raise ModelFailure(str(exc), "model_failed") from None
     with tempfile.TemporaryDirectory(prefix="wx-draft-", dir="/dev/shm" if photos else "/tmp") as directory:
         root = Path(directory)
         env = {k: os.environ[k] for k in ("HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY") if k in os.environ}
@@ -54,24 +64,35 @@ def run(req, instruction, payload, photos, *, web):
             req.fresh()
             proc = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            raise ModelFailure(backend.FAILED, "model_timeout") from None
         except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError):
-            raise Refused(backend.FAILED) from None
+            raise ModelFailure(backend.FAILED, "model_failed") from None
+        except Refused as exc:
+            reason = "model_timeout" if now() >= req.deadline else "model_failed"
+            raise ModelFailure(str(exc), reason) from None
         deadline = now() + TIMEOUT
 
         def poll():
             nonlocal data
             req.fresh()
             if now() >= deadline:
-                raise Refused(f"{backend.NAME} 起草超时。没有复制或发送。")
+                raise ModelFailure(f"{backend.NAME} 起草超时。没有复制或发送。", "model_timeout")
             try:
                 raw, _ = proc.communicate(data, timeout=0.03)
-                if proc.returncode:
-                    raise Refused(backend.FAILED)
-                req.draft = answer(backend, raw, web=web)
             except subprocess.TimeoutExpired:
                 data = None
-            except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
-                raise Refused(backend.FAILED) from None
+                return
+            except OSError:
+                raise ModelFailure(backend.FAILED, "model_failed") from None
+            if proc.returncode:
+                raise ModelFailure(backend.FAILED, "model_failed", proc.returncode)
+            try:
+                req.draft = answer(backend, raw, web=web)
+            except Refused as exc:
+                raise ModelFailure(str(exc), "invalid_result") from None
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError):
+                raise ModelFailure(backend.FAILED, "invalid_result") from None
 
         with proc:
             try:

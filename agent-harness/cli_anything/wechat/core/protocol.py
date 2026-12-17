@@ -16,6 +16,8 @@ QUOTE = re.compile(r"(?:Quote [^\n\t]{1,64}'s message|引用(?:了)?[^\n\t]{1,64
 WAKE = re.compile(MENTION + r"/chat[ \u2005\u3000]*")
 STOP = re.compile(r"/stop[ \u2005\u3000]*")
 STATUS = re.compile(MENTION + r"/status[ \u2005\u3000]*")
+MODEL_STATUS = {"testing": "正在测试，稍后再查 /status", "busy": "等待空闲，稍后再查 /status",
+                "ok": "连通", "failed": "测试失败", "timeout": "测试超时"}
 HELP = re.compile(MENTION + r"/help[ \u2005\u3000]*")
 PHOTO_LIMIT = 12*1024*1024
 ALBUM_LIMIT = 40*1024*1024

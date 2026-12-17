@@ -6,10 +6,11 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+from threading import Event
 
 from .chat import ChatSession, ChatWindow
 from .draft import drafting
-from .harness import HARNESS, check_host
+from .harness import HARNESS, ModelFailure, check_host
 from .group_log import GroupLog, group_tag, read_anchor
 from .intent import IntentBatch, MAX_BATCH, valid_labels
 from .identity import BOT_NAME
@@ -30,21 +31,56 @@ STOP_REASONS = {
     "history": "无法确认原群消息仍然连续，监听已停止。",
     "expired": "等待超时或桌面暂停，监听已停止。",
 }
+JOURNAL_SOCKET = "/run/systemd/journal/socket"
+DESKTOP_SKIPS = {"cancelled": "queue", "recalled": "queue", "queue_full": "queue",
+                 "source_unverified": "pre_send"}
+PROBE_TEXT = "WeChat Bot connectivity test."
+PROBE_TIMEOUT = 12
+PROBE_TTL = 60
+
+
+def log_skip(key, phase, reason, exit_code=None):
+    if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key):
+        return
+    message = f"request={key} phase={phase} reason={reason}"
+    if type(exit_code) is int and -255 <= exit_code <= 255:
+        message += f" exit_code={exit_code}"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as journal:
+            journal.sendto(f"SYSLOG_IDENTIFIER=wechat-ask-skip\nPRIORITY=6\nMESSAGE={message}\n".encode(),
+                           JOURNAL_SOCKET)
+    except OSError:
+        pass
 
 
 def model_text(proc, cancel, request, **context):
-    if cancel and cancel.is_set():
-        raise Refused("本轮已结束。")
-    with drafting(request, False, **context) as poll:
-        while request.draft is None:
-            if cancel and cancel.is_set():
-                raise Refused("本轮已结束。")
-            if proc.poll() is not None:
-                raise Refused("微信监听已退出。")
-            poll()
-    if cancel and cancel.is_set():
-        raise Refused("本轮已结束。")
+    try:
+        if cancel and cancel.is_set():
+            raise ModelFailure("本轮已结束。", "cancelled")
+        with drafting(request, False, **context) as poll:
+            while request.draft is None:
+                if cancel and cancel.is_set():
+                    raise ModelFailure("本轮已结束。", "cancelled")
+                if proc.poll() is not None:
+                    raise ModelFailure("微信监听已退出。", "desktop_disconnected")
+                poll()
+        if cancel and cancel.is_set():
+            raise ModelFailure("本轮已结束。", "cancelled")
+    except ModelFailure:
+        raise
+    except (Refused, OSError) as exc:
+        reason = "model_timeout" if now() >= request.deadline else "model_failed"
+        message = str(exc) if isinstance(exc, Refused) else "无法启动本机模型。"
+        raise ModelFailure(message, reason) from None
     return request.draft.strip()
+
+
+def probe_model(proc, cancel):
+    try:
+        draft = model_text(proc, cancel, Request(PROBE_TEXT, "probe", now() + PROBE_TIMEOUT))
+        return "ok" if draft == "WX_MODEL_OK" else "failed"
+    except ModelFailure as exc:
+        return {"model_timeout": "timeout", "cancelled": "busy"}.get(exc.reason, "failed")
 
 
 def classify(proc, context, parent, lines, cancel):
@@ -110,8 +146,14 @@ def deliver(proc, key, question, limited, photos, cancel, details):
                               question.recovered, inferred=question.inferred,
                               public_topic=session.topic if session.awake else question.standby_topic,
                               on_search=searched.append)
+            if answer is None and not (cancel and cancel.is_set()):
+                log_skip(key, "model", "no_reply")
+        except ModelFailure as exc:
+            if exc.reason != "cancelled" and not (cancel and cancel.is_set()):
+                log_skip(key, "model", exc.reason, exc.exit_code)
         except Refused:
-            pass
+            if not (cancel and cancel.is_set()):
+                log_skip(key, "model", "invalid_result")
     if proc.poll() is None:
         session.stage(key, answer, searched, question.text)
         send(proc.stdin, id=key, answer=answer)
@@ -130,9 +172,10 @@ def admitted(times):
 class HostEvents:
     """Dispatch one desktop connection in order while model calls run in the pool."""
 
-    def __init__(self, proc, pool, status, heartbeat, log, recovery_path):
+    def __init__(self, proc, pool, status, heartbeat, log, recovery_path, probes):
         self.proc = proc
         self.pool = pool
+        self.probes = probes
         self.status = status
         self.heartbeat = heartbeat
         self.log = log
@@ -143,6 +186,9 @@ class HostEvents:
         self.answer_times = deque()
         self.route_times = deque()
         self.sent = self.skipped = 0
+        self.probe = None
+        self.probe_until = 0
+        self.probe_cancel = Event()
 
     def report(self, state):
         self.status(state, self.sent, self.skipped, self.detail)
@@ -175,6 +221,7 @@ class HostEvents:
         self.report_history()
 
     def schedule_maintenance(self, instant):
+        self.probe_cancel.set()
         self.period = slot(instant)
         self.maintenance = self.pool.submit(self.memory.maintain, instant, self.proc)
 
@@ -195,6 +242,7 @@ class HostEvents:
             return
         parent = self.jobs.parent_text(data["parent"])
         self.session.mark_answer(context)
+        self.probe_cancel.set()
         self.intents.submit(self.pool, classify, self.proc, context, parent)
         if not self.jobs.pending_ids:
             self.report("判断是否需要接话")
@@ -221,9 +269,16 @@ class HostEvents:
             self.recovery.add(key, record, offset)
 
     def ask(self, data, key):
+        self.probe_cancel.set()
         task = self.jobs.begin(key)
-        details = checked_details(data.get("details", []))
+        try:
+            details = checked_details(data.get("details", []))
+        except Refused:
+            log_skip(key, "input", "invalid_details")
+            raise
         limited = not admitted(self.answer_times)
+        if limited:
+            log_skip(key, "queue", "rate_limited")
         self.detail = self.connection + f"最近一问附带 {len(task.history)} 条原文、{len(task.memories)} 条摘要要点"
         try:
             photos = checked_photos(data.get("photos", []))
@@ -239,6 +294,24 @@ class HostEvents:
             self.detail += " · 断线补答"
         self.report("模型回答中")
         self.jobs.submit(self.pool, deliver, self.proc, limited, photos, details)
+
+    def model_status(self):
+        instant = now()
+        if self.probe is not None:
+            if not self.probe.done():
+                return "testing"
+            try:
+                result = self.probe.result()
+            except Exception:
+                result = "failed"
+            if result != "busy" and instant < self.probe_until:
+                return result
+        if self.jobs.pending_ids or self.intents.busy or not self.maintenance.done():
+            return "busy"
+        self.probe_cancel = Event()
+        self.probe = self.probes.submit(probe_model, self.proc, self.probe_cancel)
+        self.probe_until = instant + PROBE_TTL
+        return "testing"
 
     def prepare_write(self, key):
         if key:
@@ -292,7 +365,16 @@ class HostEvents:
                 self.log.sync(data["baseline"])
                 self.report("已重新核对原群，等待新指令")
             case "sent" | "skip":
+                if kind == "skip":
+                    reason = data.get("reason")
+                    if isinstance(reason, str) and reason in DESKTOP_SKIPS:
+                        log_skip(key, DESKTOP_SKIPS[reason], reason)
                 self.finish(key, sent=kind == "sent")
+            case "send_guard":
+                if isinstance(key, str) and key in self.jobs.pending_ids:
+                    log_skip(key, "pre_send", "source_unverified")
+            case "model_status":
+                send(self.proc.stdin, model=self.model_status())
             case "writing":
                 self.prepare_write(key)
             case _:
@@ -304,12 +386,15 @@ def bridge(proc, status, container, anchor=None, heartbeat=None, recovery_path=N
     if anchor and group_tag(anchor["container"], ready["binding"]) != anchor["tag"]:
         raise Refused("原群记录与本次绑定不符。")
     log = GroupLog(anchor["container"] if anchor else container, ready["binding"])
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        events = HostEvents(proc, pool, status, heartbeat, log, recovery_path)
-        events.start(ready)
-        del ready
-        while True:
-            events.dispatch(read(proc.stdout))
+    with ThreadPoolExecutor(max_workers=3) as pool, ThreadPoolExecutor(max_workers=1) as probes:
+        events = HostEvents(proc, pool, status, heartbeat, log, recovery_path, probes)
+        try:
+            events.start(ready)
+            del ready
+            while True:
+                events.dispatch(read(proc.stdout))
+        finally:
+            events.probe_cancel.set()
 
 
 def host(container):

@@ -33,6 +33,10 @@ class IntentBatch:
         self._decision = None
         self.discard()
 
+    @property
+    def busy(self):
+        return self._decision is not None and not self._decision.done()
+
     def discard(self):
         if self._decision is not None:
             self._cancel.set()

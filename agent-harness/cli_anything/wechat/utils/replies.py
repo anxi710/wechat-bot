@@ -5,7 +5,8 @@ from itertools import islice
 import secrets
 
 from ..core.jobs import MAX_PENDING
-from ..core.protocol import HELP, MAX_DETAILS, MAX_PHOTOS, PHOTOS, parse, reply, supplement
+from ..core.harness import HARNESS
+from ..core.protocol import HELP, MAX_DETAILS, MAX_PHOTOS, MODEL_STATUS, PHOTOS, parse, reply, supplement
 from ..core.intent import can_follow
 from ..core.request import Refused
 from ..core.voice import HELP_TEXT, status_reply
@@ -55,10 +56,13 @@ class LocalReport:
         self.phase = ReportPhase.IDLE
         return key
 
-    def render(self, tasks, until, connected):
+    def render(self, tasks, until, connected, model=None):
         if HELP.fullmatch(self.row[1]):
             return HELP_TEXT
-        return reply(status_reply(until, tasks.waiting, tasks.busy, connected))
+        line = status_reply(until, tasks.waiting, tasks.busy, connected)
+        if model is not None:
+            line += f" 模型 {HARNESS} · {MODEL_STATUS[model]}。"
+        return reply(line)
 
 
 class Phase(Enum):
@@ -80,6 +84,7 @@ class ReplyQueue:
     def _reset(self):
         self.phase = Phase.IDLE
         self.answer = None
+        self.skip_reason = None
 
     @property
     def active(self):
@@ -176,30 +181,33 @@ class ReplyQueue:
                 self.emit("cancel", id=key)
         return True
 
-    def _cancel(self):
+    def _cancel(self, reason):
+        self.skip_reason = reason
         self.phase = Phase.CANCELLING
         self.emit("cancel", id=self.active)
 
-    def _skip(self, key):
+    def _skip(self, row, reason):
+        _, original, _, key = row
         self.additions.pop(key, None)
-        self.emit("skip", id=key)
+        self.emit("skip", id=key, **({"reason": reason} if parse(original, natural=True) else {}))
 
     def recall(self, position):
-        for slot, (pos, original, _, key) in enumerate(self.rows):
+        for slot, row in enumerate(self.rows):
+            pos, original, _, key = row
             if not original or (pos != position and not any(p == position for p, _, _ in self.additions.get(key, ()))):
                 continue
             if key == self.active:
-                self._cancel()
+                self._cancel("recalled")
             else:
                 del self.rows[slot]
-                self._skip(key)
+                self._skip(row, "recalled")
             break
 
     def stop(self, *, clicked):
         while len(self.rows) > int(bool(self.active)):
-            self._skip(self.rows.pop()[-1])
+            self._skip(self.rows.pop(), "cancelled")
         if self.active and not clicked:
-            self._cancel()
+            self._cancel("cancelled")
 
     def finish(self):
         key = self.rows.popleft()[-1]

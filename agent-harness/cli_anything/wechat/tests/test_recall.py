@@ -23,6 +23,7 @@ class WatchCase(unittest.TestCase):
         w.chat.accept("@hermes /chat", now())
         self.pipe = self.enterContext(patch.object(ask, "send"))
         self.enterContext(patch.object(ask.select, "select", return_value=([], [], [])))
+        w.model_status = Mock(return_value="testing")
 
     def events(self, name):
         return [c.kwargs for c in self.pipe.call_args_list if c.kwargs["event"] == name]
@@ -85,6 +86,7 @@ class RecallTests(WatchCase):
         removed, kept = w.tasks.rows
         self.show(["甲", "乙", NOTICE, "/ask 保留", "/ask 新问题"])
         self.assertEqual([e["id"] for e in self.events("skip")], [removed[-1]])
+        self.assertEqual(self.events("skip")[0]["reason"], "recalled")
         self.assertEqual(w.tasks.rows[0], kept)
         self.assertTrue(w.source())
         self.assertEqual([entry[1] for entry in w.tasks.rows], ["/ask 保留", "/ask 新问题"])
