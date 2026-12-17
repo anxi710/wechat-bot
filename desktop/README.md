@@ -104,13 +104,20 @@ wx-desk status
 
 - `wx-desk open` 提示桌面尚未就绪时，先用 `wx-desk status` 检查状态。首次启动需要数秒。账号退出后用查看器登录。
 - 只收到本地帮助、提问无响应时，先检查昵称和所选服务。Codex 需要可用的登录、模型目录和额度。Claude Code 需要有效的 API 密钥文件、权限和额度。前台仅用环境变量成功，无法证明后台能读取密钥文件。待机时用完整 `@hermes /ask 问题`。单发 `/ask` 只在连聊中生效。
-- 在宿主机运行 `journalctl --user -u hermes-wechat.service -t wechat-ask-skip --since today --no-pager` 查看问答跳过原因。记录含时间、请求号、阶段、原因及可取得的进程退出码，沿用系统 journal 的留存设置。群消息、草稿、原始错误输出和登录凭据不会写入此日志。
+- 在宿主机运行 `journalctl --user -u hermes-wechat.service -t wechat-ask-skip --since today --no-pager` 查看问答跳过原因。记录含时间、请求号、阶段、原因及可取得的进程退出码，沿用系统 journal 的留存设置。群消息、草稿、原始错误输出和登录凭据不会写入此日志。也可在群内发送 `@hermes /status` 查看当前模型后端的 30 秒异步连通探测结果（60 秒内复用，问答优先）。
 - 完整群标题含人数。群名、人数或账号发生变化时，先暂停并人工核对。当前版本单群绑定，`bind` 不覆盖已有配置。不要复制别人的绑定文件或手工改校验值。目标无法确认时改用手动起草。
 - 若提示上次发送未确认，核对手机和私有桌面。不要清除 `ask.pending` 或重发。
 - 若 `wx-desk status` 显示历史未接续，程序会保留断点并继续记录新消息。保持原群停在最新消息，留空输入框。每次连接空闲时最多复核三次。补录不会触发旧指令。复核耗尽后，未决断点保留到下次连接。恢复规则见[实现说明](../agent-harness/WECHAT.md)。
 - 如果只更新登录窗口，可以在服务运行时执行 `./desktop/install-service.sh --viewer-only`。安装程序核对服务文件和 `wx-desk` 的其他操作后，只替换 `wx-desk`。新逻辑从下次打开窗口起生效，当前窗口、微信登录和监听保持不变。
 - 若只更新监听与问答 CLI（不改动服务单元、会话脚本和 `wx-desk`），可先停止监听 `systemctl --user stop hermes-wechat.service`，再运行 `./desktop/install-service.sh --cli-only`，最后启动 `systemctl --user start hermes-wechat.service`。该入口保留现有容器、登录状态、原群绑定与 `wx-desk` 不变。
 - 全量升级前确认没有待答或结果不明的发送。先执行 `wx-desk pause` 和 `wx-desk stop`。在新源码目录重新运行 `./desktop/prepare.sh` 和 `./desktop/install-service.sh`。再执行 `wx-desk start`，核对群和账号后用 `wx-desk ask` 恢复。全量安装会拒绝覆盖运行中的服务。回退时按相同步骤安装保留的旧版源码，勿删除数据卷。
+
+### 代理与校时配置
+
+用户级 systemd 服务不会自动继承交互式终端里的环境变量。`desktop/install-service.sh` 升级时只覆盖基础 `.service` 文件，会保留已有的 `*.service.d/` drop-in 目录不变。修改 drop-in 后请运行 `systemctl --user daemon-reload`，并在合适时机重启对应服务。
+
+- **宿主机模型代理（`hermes-wechat.service.d`）**：宿主机调用 `codex` 或 `claude` 时会传递 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`，而私有微信容器固定禁用宿主机代理（`--http-proxy=false`）。如需为模型请求设置本地代理，可在 `~/.config/systemd/user/hermes-wechat.service.d/` 添加 `.conf` 文件，在 `[Service]` 中配置 `Environment=HTTP_PROXY=http://127.0.0.1:<代理端口>`、`HTTPS_PROXY=...`、`NO_PROXY=127.0.0.1,localhost,::1`，勿将个人端口或凭据提交到仓库。
+- **开机或唤醒后校时（`hermes-wechat-desktop.service.d`）**：群记录时间、6 小时摘要分段（上海时间）、72 小时清理与 `/chat`、`/status` 计时均依赖准确的宿主机系统时间。若服务在开机后早于网络对时启动，可在 `~/.config/systemd/user/hermes-wechat-desktop.service.d/` 添加 `.conf` 文件，在 `[Service]` 中先清空 `ExecStart=`，再等待时间同步后启动桌面（例如 `ExecStart=/bin/sh -c '/usr/bin/chronyc -n waitsync 0 0.1 0 2 >/dev/null && exec "%h/.local/lib/hermes-wechat/wx-desk" desktop'`）。
 
 ## 开发与旧入口
 

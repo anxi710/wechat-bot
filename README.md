@@ -79,7 +79,7 @@ wx-desk pause && wx-desk harness claude && wx-desk ask
 | `@hermes /chat` | 问候并开启 5 分钟连聊。期间可直接提问、追问或补充条件。 |
 | `/ask 只看西湖边的` | 连聊中明确追问。每次有效提问续时 5 分钟。 |
 | `/stop` | 提前结束连聊，回到待机。已发出的消息无法撤回。 |
-| `@hermes /status` | 查看剩余时间、队列和历史接续情况。 |
+| `@hermes /status` | 查看剩余时间、队列、历史接续与当前模型连通性。 |
 | `@hermes /help` | 显示简短命令表。单发 `/help` 不响应。帮助和状态查询都不续时。 |
 
 待机时，收到联网答复后，可在 5 分钟内紧接着发 `@hermes /ask 那周末几点开门`。助手可沿用刚才查过的公开关键词。若中间有人插话，或要查的名称只在答复中出现，请在追问里写明公开名称。
@@ -138,7 +138,7 @@ flowchart TD
 | [模型调用](agent-harness/cli_anything/wechat/core/harness.py) | [Codex CLI](agent-harness/cli_anything/wechat/core/codex.py)、[Claude Code](agent-harness/cli_anything/wechat/core/claude.py) | 共用提示词和超时控制，分别处理权限、图片和返回结果。 |
 | [问答](agent-harness/cli_anything/wechat/core/ask.py)与[检索](agent-harness/cli_anything/wechat/core/web.py) | 后端内置搜索、Exa | 判断意图、处理图文问题，按需查证公开资料。 |
 
-[实现与边界](agent-harness/WECHAT.md) · [测试指南](agent-harness/cli_anything/wechat/tests/TEST.md) · [性能复测](PERF.md) · [参与开发](CONTRIBUTING.md)
+[实现与边界](agent-harness/WECHAT.md) · [更新日志](CHANGELOG.md) · [测试指南](agent-harness/cli_anything/wechat/tests/TEST.md) · [性能复测](PERF.md) · [参与开发](CONTRIBUTING.md)
 
 ## 致谢与许可
 
