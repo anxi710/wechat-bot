@@ -81,10 +81,33 @@ class AskTests(unittest.TestCase):
                         "引用 @hermes /status", "@hermes /status 现在"):
             self.assertFalse(STATUS.fullmatch(invalid))
         with patch("cli_anything.wechat.core.voice.now", return_value=100):
-            self.assertIn("待机", reply(status_reply(0,0,False,True)))
-            self.assertNotIn("没有待答", status_reply(0,1,False,True))
-            busy = reply(status_reply(225,2,True,False))
-            for value in ("2 分 05 秒", "答题", "2 题排队", "历史有缺口"):
+            standby_idle = reply(status_reply(0, 0, False, True))
+            self.assertEqual(standby_idle, status_reply(0, 0, False, True))
+            self.assertIsNone(parse(standby_idle, natural=True))
+            for value in ("待机中，艾特我加 /ask 可单问，加 /chat 可连聊 5 分钟。", "当前空闲", "近期记录连续"):
+                self.assertIn(value, standby_idle)
+            for stale in ("没有待答", "直接问就能续杯", "记录已接上", "历史有缺口"):
+                self.assertNotIn(stale, standby_idle)
+
+            standby_queued = reply(status_reply(0, 1, False, True))
+            self.assertIn("1 题排队", standby_queued)
+            self.assertNotIn("当前空闲", standby_queued)
+            self.assertNotIn("正在答题", standby_queued)
+
+            chat_idle = reply(status_reply(225, 0, False, True))
+            for value in ("连聊中，本轮还剩 2 分 05 秒（点名、/ask 或接话后自动续时，/stop 结束）。",
+                          "当前空闲", "近期记录连续"):
+                self.assertIn(value, chat_idle)
+            self.assertNotIn("随时接单", chat_idle)
+            self.assertIsNone(parse(chat_idle, natural=True))
+
+            busy_only = reply(status_reply(225, 0, True, False))
+            self.assertIn("正在答题。", busy_only)
+            self.assertNotIn("另有", busy_only)
+            self.assertIn("部分更早历史未接上，不影响新提问", busy_only)
+
+            busy = reply(status_reply(225, 2, True, False))
+            for value in ("2 分 05 秒", "正在答题，另有 2 题排队", "部分更早历史未接上，不影响新提问", "/stop 结束"):
                 self.assertIn(value, busy)
 
     def test_help_is_local_and_never_triggers_itself(self):

@@ -122,10 +122,11 @@ def farewell(manual, directory=None):
 
 def status_reply(until, waiting, busy, connected):
     left = max(0, int(until-now()))
-    mode = (f"本轮还剩 {left//60} 分 {left%60:02} 秒，直接问就能续杯。" if left else
-            "正在待机，艾特我加 /chat 就开聊。")
-    work = "正在答题" if busy else "随时接单" if left else "没有待答问题"
+    waiting = max(0, int(waiting))
+    mode = (f"连聊中，本轮还剩 {left//60} 分 {left%60:02} 秒（点名、/ask 或接话后自动续时，/stop 结束）。"
+            if left else "待机中，艾特我加 /ask 可单问，加 /chat 可连聊 5 分钟。")
+    work = "正在答题" if busy else "当前空闲"
     if waiting:
         work = (work + "，另有 " if busy else "") + f"{waiting} 题排队"
-    history = "记录已接上" if connected else "历史有缺口，正在记新消息"
+    history = "近期记录连续" if connected else "部分更早历史未接上，不影响新提问"
     return f"「{HEADER} · {local_time():%H:%M}」在线。{mode}{work}。{history}。"

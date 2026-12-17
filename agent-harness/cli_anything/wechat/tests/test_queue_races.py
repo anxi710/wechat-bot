@@ -1,9 +1,13 @@
 """Drive AskWatch through screen changes, host replies and simulated echoes."""
 from unittest.mock import call, patch
 
+from cli_anything.wechat.core.protocol import reply
+from cli_anything.wechat.core.request import now
 from cli_anything.wechat.core.voice import HELP_TEXT
+from cli_anything.wechat.tests.test_burst import keys
 from cli_anything.wechat.tests.test_recall import NOTICE, QUESTION, WatchCase, items
 from cli_anything.wechat.utils import ask
+from cli_anything.wechat.utils.replies import LocalReport, ReplyQueue
 
 
 class QueueRaceTests(WatchCase):
@@ -136,3 +140,71 @@ class QueueRaceTests(WatchCase):
         self.assertEqual(self.ids("skip"), [self.first])
         self.w.edit.set_text_contents.assert_called_once_with(HELP_TEXT)
         self.w.desktop.click.assert_called_once_with(self.w)
+
+    def test_status_counts_only_actual_questions_when_control_messages_are_active(self):
+        for control, until, expected_mode in (
+            ("@hermes /chat", now() + 180, "连聊中"),
+            ("/stop", 0, "待机中"),
+            (None, 0, "待机中"),
+        ):
+            with self.subTest(control=control, trailing=False):
+                q = ReplyQueue(lambda *a, **kw: None)
+                report = LocalReport()
+                report.queue(2, "@hermes /status", now())
+                q.append((1, control, now(), "c" * 32), wake=control == "@hermes /chat")
+                q.begin()
+                self.assertFalse(q.busy)
+                self.assertEqual(q.waiting, 0)
+                rendered = report.render(q, until, True)
+                self.assertEqual(reply(rendered), rendered)
+                self.assertIn(expected_mode, rendered)
+                self.assertIn("当前空闲", rendered)
+                self.assertNotIn("正在答题", rendered)
+                self.assertNotIn("排队", rendered)
+
+            with self.subTest(control=control, trailing=True):
+                q = ReplyQueue(lambda *a, **kw: None)
+                report = LocalReport()
+                report.queue(3, "@hermes /status", now())
+                q.append((1, control, now(), "c" * 32), wake=control == "@hermes /chat")
+                q.append((2, "@hermes /ask 顺便问一下", now(), "q" * 32))
+                q.begin()
+                self.assertFalse(q.busy)
+                self.assertEqual(q.waiting, 1)
+                rendered = report.render(q, until, False)
+                self.assertEqual(reply(rendered), rendered)
+                self.assertIn(expected_mode, rendered)
+                self.assertIn("1 题排队", rendered)
+                self.assertNotIn("当前空闲", rendered)
+                self.assertNotIn("正在答题", rendered)
+                self.assertIn("部分更早历史未接上，不影响新提问", rendered)
+
+        q = ReplyQueue(lambda *a, **kw: None)
+        report = LocalReport()
+        report.queue(4, "@hermes /status", now())
+        q.append((1, "@hermes /ask 第一问", now(), "a" * 32))
+        q.append((2, "/stop", now(), "b" * 32))
+        q.append((3, "@hermes /ask 第二问", now(), "d" * 32))
+        self.assertFalse(q.busy)
+        self.assertEqual(q.waiting, 2)
+        q.begin()
+        self.assertTrue(q.busy)
+        self.assertEqual(q.waiting, 1)
+        rendered = report.render(q, 0, True)
+        self.assertIn("正在答题，另有 1 题排队", rendered)
+
+    def test_watch_status_during_active_chat_greeting_reports_queued_question_not_busy(self):
+        self.w.tasks.finish()
+        self.w.chat.update(0)
+        self.w.rows = keys(["甲", "乙"])
+        self.w.tasks = ask.ReplyQueue(ask.emit_event)
+        screen = ["甲", "乙", "@hermes /chat", "/ask 顺便问一句", "@hermes /status"]
+        self.show(screen)
+        self.w.tasks.begin()
+        self.w.tasks.ready("开场白。")
+        self.w.advance()
+        rendered = self.w.edit.set_text_contents.call_args.args[0]
+        self.assertIn("连聊中", rendered)
+        self.assertIn("1 题排队", rendered)
+        self.assertNotIn("正在答题", rendered)
+        self.assertNotIn("-1", rendered)
