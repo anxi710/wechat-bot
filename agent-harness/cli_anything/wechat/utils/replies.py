@@ -1,6 +1,7 @@
 """A FIFO for questions and an independent slot for local help and status replies."""
 from collections import deque
 from enum import Enum, auto
+from itertools import islice
 import secrets
 
 from ..core.jobs import MAX_PENDING
@@ -57,7 +58,7 @@ class LocalReport:
     def render(self, tasks, until, connected):
         if HELP.fullmatch(self.row[1]):
             return HELP_TEXT
-        return reply(status_reply(until, tasks.waiting, bool(tasks.active), connected))
+        return reply(status_reply(until, tasks.waiting, tasks.busy, connected))
 
 
 class Phase(Enum):
@@ -93,8 +94,13 @@ class ReplyQueue:
         return len(self.rows) >= MAX_PENDING
 
     @property
+    def busy(self):
+        return bool(self.active and parse(self.rows[0][1], natural=True))
+
+    @property
     def waiting(self):
-        return sum(bool(parse(row[1], natural=True)) for row in self.rows) - int(bool(self.active))
+        start = int(bool(self.active))
+        return sum(bool(parse(row[1], natural=True)) for row in islice(self.rows, start, None))
 
     def append(self, row, *, wake=False):
         self.rows.append(row)

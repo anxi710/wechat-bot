@@ -107,6 +107,7 @@ wx-desk status
 - 完整群标题含人数。群名、人数或账号发生变化时，先暂停并人工核对。当前版本单群绑定，`bind` 不覆盖已有配置。不要复制别人的绑定文件或手工改校验值。目标无法确认时改用手动起草。
 - 若提示上次发送未确认，核对手机和私有桌面。不要清除 `ask.pending` 或重发。
 - 若 `wx-desk status` 显示历史未接续，程序会保留断点并继续记录新消息。保持原群停在最新消息，留空输入框。每次连接空闲时最多复核三次。补录不会触发旧指令。复核耗尽后，未决断点保留到下次连接。恢复规则见[实现说明](../agent-harness/WECHAT.md)。
+- 若只更新监听与问答 CLI（不改动服务单元、会话脚本和 `wx-desk`），可先停止监听 `systemctl --user stop hermes-wechat.service`，再运行 `./desktop/install-service.sh --cli-only`，最后启动 `systemctl --user start hermes-wechat.service`。该入口保留现有容器、登录状态、原群绑定与 `wx-desk` 不变。
 - 升级前确认没有待答或结果不明的发送。先执行 `wx-desk pause` 和 `wx-desk stop`。在新源码目录重新运行 `./desktop/prepare.sh` 和 `./desktop/install-service.sh`。再执行 `wx-desk start`，核对群和账号后用 `wx-desk ask` 恢复。安装程序拒绝覆盖运行中的服务。回退时按相同步骤安装保留的旧版源码，勿删除数据卷。
 
 ## 开发与旧入口

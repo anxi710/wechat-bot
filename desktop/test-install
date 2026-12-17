@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     # No inherited PATH, user bus, credentials or display. Unknown commands cannot fall back to host tools.
     commands.mkdir(parents=True)
     env = dict(PATH=str(commands), HOME=tmp, XDG_RUNTIME_DIR=tmp, TMPDIR=tmp, LANG="C.UTF-8")
-    for cmd in "bash sh cat chmod cmp cp dirname grep id install ln mkdir mktemp mv readlink timeout touch unlink".split():
+    for cmd in "bash sh cat chmod cmp cp dirname grep gzip id install ln mkdir mktemp mv readlink rm sed tar timeout touch unlink".split():
         (commands / cmd).symlink_to("/usr/bin/" + cmd)
     for name, body in {
         "systemctl": """case "$2" in
@@ -272,6 +272,30 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as disp
     run(desk, "stop")
     run(install)
     assert b"New release" in (app / "service.sh").read_bytes()
+    # Test --cli-only: desktop may stay active and wx-desk may hold a viewer-only patch, while listener must be stopped.
+    desktop.touch()
+    listener.touch()
+    installed_desk = (app / "wx-desk").read_text()
+    viewer_patched = installed_desk.replace("        exec \"$viewer\"", "        # viewer-only-patch\n        exec \"$viewer\"", 1)
+    assert viewer_patched != installed_desk
+    (app / "wx-desk").write_text(viewer_patched)
+    with (source / "agent-harness/cli_anything/wechat/core/voice.py").open("a") as file:
+        file.write("\n# cli-only-marker\n")
+    run(install, "--unknown", ok=False)
+    run(install, "--cli-only", ok=False)
+    listener.unlink()
+    run(install, "--cli-only")
+    assert (app / "wx-desk").read_text() == viewer_patched
+    assert b"cli-only-marker" in (stage / "wechat-hermes-cli/agent-harness/cli_anything/wechat/core/voice.py").read_bytes()
+    with tarfile.open(app / "wechat-hermes-cli-watch.tar.gz") as archive:
+        member = archive.extractfile("wechat-hermes-cli/agent-harness/cli_anything/wechat/core/voice.py")
+        assert b"cli-only-marker" in member.read()
+    assert json.loads((stage / "ask.anchor").read_bytes()) == pin
+    assert (stage / "ask.sidebar").read_text() == sidebar
+    with (source / "desktop/service.sh").open("a") as file:
+        file.write("\n# Service drift\n")
+    run(install, "--cli-only", ok=False)
+    desktop.unlink()
     if Path("/usr/bin/systemctl").is_file():
         assert [p for p in units.rglob("*") if p.is_symlink()] == [enabled]
         autostart("disable")
