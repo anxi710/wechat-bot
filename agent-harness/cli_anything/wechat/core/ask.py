@@ -35,7 +35,7 @@ JOURNAL_SOCKET = "/run/systemd/journal/socket"
 DESKTOP_SKIPS = {"cancelled": "queue", "recalled": "queue", "queue_full": "queue",
                  "source_unverified": "pre_send"}
 PROBE_TEXT = "WeChat Bot connectivity test."
-PROBE_TIMEOUT = 12
+PROBE_TIMEOUT = 30
 PROBE_TTL = 60
 
 
